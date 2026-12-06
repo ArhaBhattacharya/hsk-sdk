@@ -8,27 +8,29 @@
 
 Given a matrix $A \in \mathbb{R}^{m \times n}$ arriving as a stream of linear updates $A \leftarrow A + \Delta A$, `StreamingSketch` maintains two linear projections following the Halko–Martinsson–Tropp (HMT) single-pass framework:
 
-$$Y^\top = (A \Omega)^\top \in \mathbb{R}^{l \times m}, \qquad W = \Psi A \in \mathbb{R}^{s \times n}$$
+$$
+Y^\top = (A \Omega)^\top \in \mathbb{R}^{l \times m}, \qquad W = \Psi A \in \mathbb{R}^{s \times n}
+$$
 
 where:
 
 * $l = \min(\text{rank} + \text{oversample}, m, n)$ is the range sketch dimension.
-* $s = \min(m, \max(l, \lceil \gamma_{\mathrm{core}} \cdot l \rceil))$ is the core sketch dimension ($\gamma_{\mathrm{core}} =$ `core_factor`).
+* $s = \min(m, \max(l, \lceil \gamma_{\mathrm{core}} \cdot l \rceil))$ is the core sketch dimension ($\gamma_{\mathrm{core}}$ = `core_factor`).
 * $\Omega \in \mathbb{R}^{n \times l}$ and $\Psi^\top \in \mathbb{R}^{m \times s}$ are independent **Hybrid CountSketch + Subsampled Randomized Hadamard Transform (SRHT)** test matrices.
 
 ### Hybrid Test Matrix Structure
 
-Let $c = 2^{\lceil \log_2(\gamma_c \cdot l) \rceil}$ (where $\gamma_c =$ `c_factor`). If $c \lt n$, $\Omega$ is defined implicitly as:
+Let $c = 2^{\lceil \log_2(\gamma_c \cdot l) \rceil}$ (where $\gamma_c$ = `c_factor`). If $c \lt n$, $\Omega$ is defined implicitly as:
 
 $$
-\Omega(j, t) = \frac{\sigma(j) \, d_{b(j)}}{\sqrt{l}} (-1)^{\mathrm{popcount}(b(j) \,\&\, r_t)}
+\Omega(j, t) = \frac{\sigma(j) d_{b(j)}}{\sqrt{l}} (-1)^{\mathrm{popcount}(b(j) \land r_t)}
 $$
 
 where $b(j) \in \lbrace 0, \dots, c-1 \rbrace$ is a Lemire fastrange hash bucket, $\sigma(j) \in \lbrace -1, +1 \rbrace$ is a random sign, $d \in \lbrace -1, +1 \rbrace^c$ is a Rademacher diagonal, and $\lbrace r_t \rbrace_{t=0}^{l-1}$ are $l$ distinct Walsh–Hadamard rows. If $c \ge n$, CountSketch is bypassed ($b(j) = j, \sigma(j) = 1$) and $N = 2^{\lceil \log_2 n \rceil}$.
 
 * **Turnstile Linearity:** Subtracting an entry (`scale=-1.0`) is exact up to IEEE-754 rounding.
 * **Associative Merging:** Sketches sharing `(m, n, rank, oversample, core_factor, c_factor, seed)` merge via $(Y_A^\top + Y_B^\top, W_A + W_B)$.
-* **Finalization:** Given $(Y^\top, W)$, `finalize(k)` computes an orthonormal basis $Q = \mathrm{orth}(Y) \in \mathbb{R}^{m \times l}$, solves the overdetermined core least-squares problem via truncated SVD of $\Psi Q$ (cutoff $\text{rcond} \cdot \sigma_{\max}(\Psi Q)$):
+* **Finalization:** Given $(Y^\top, W)$, `finalize(k)` computes an orthonormal basis $Q = \mathrm{orth}(Y) \in \mathbb{R}^{m \times l}$, solves the overdetermined core least-squares problem via truncated SVD of $\Psi Q$ (cutoff `rcond` times $\sigma_{\max}(\Psi Q)$):
 
 $$
 X = \arg\min_{X \in \mathbb{R}^{l \times n}} \Vert (\Psi Q) X - W \Vert_F
@@ -47,7 +49,7 @@ Native CPU, CUDA, and DuckDB backends share an 88-byte little-endian header (`ma
 For matrices with slow singular-value decay, standard subspace iteration discards intermediate iterates. `rsvd_certified(..., method="krylov")` builds the Krylov subspace:
 
 $$
-\mathcal{K}_q(A^\top A, \Omega) = \mathrm{span}\!\left\lbrace Q_1, (A^\top A) Q_1, \dots, (A^\top A)^{q-1} Q_1 \right\rbrace
+\mathcal{K}_q(A^\top A, \Omega) = \mathrm{span}\left\lbrace Q_1, (A^\top A) Q_1, \dots, (A^\top A)^{q-1} Q_1 \right\rbrace
 $$
 
 * **Fused Single-Pass $A^\top (A Q)$:** Dense and CSR matrices are tiled so each row block $A_i$ computes $Y_i = A_i Q$ and accumulates $Z \mathrel{+}= A_i^\top Y_i$ while $A_i$ resides in L2 cache or GPU VRAM, halving memory traffic per step.
@@ -69,7 +71,7 @@ For a symmetric positive semi-definite (PSD) kernel matrix $K \in \mathbb{R}^{n 
 
 1. Draw $\Omega = \mathrm{orth}(G) \in \mathbb{R}^{n \times l}$ via `SplitMix64` Box–Muller Gaussians.
 2. Compute $Y = K \Omega$ (with optional `power_iters`).
-3. Shift $Y_\nu = Y + \nu \Omega$ where $\nu = \max(10^{-14}, \epsilon_{\mathrm{shift}} \cdot \Vert Y \Vert_F)$ ($\epsilon_{\mathrm{shift}} =$ `shift_eps`), and form $B = \Omega^\top Y_\nu$.
+3. Shift $Y_\nu = Y + \nu \Omega$ where $\nu = \max(10^{-14}, \epsilon_{\mathrm{shift}} \cdot \Vert Y \Vert_F)$ ($\epsilon_{\mathrm{shift}}$ = `shift_eps`), and form $B = \Omega^\top Y_\nu$.
 4. Factor $B = R^\top R$ via Cholesky (applying consistent adaptive diagonal jitter to both $B$ and $Y_\nu$ if needed).
 5. Solve $C = Y_\nu R^{-1}$ and compute thin SVD $C = U \Sigma V^\top$; set $\Lambda_i = \max(0, \Sigma_i^2 - \nu_{\text{total}})$.
 
@@ -77,7 +79,9 @@ For a symmetric positive semi-definite (PSD) kernel matrix $K \in \mathbb{R}^{n 
 
 To solve $(K + \lambda I) \alpha = b$, `nystrom_pcg_solve` applies the spectral preconditioner:
 
-$$P^{-1} = (\lambda_k + \lambda)\, U (\Lambda + \lambda I)^{-1} U^\top + (I - U U^\top)$$
+$$
+P^{-1} = (\lambda_k + \lambda) U (\Lambda + \lambda I)^{-1} U^\top + (I - U U^\top)
+$$
 
 which clusters all eigenvalues above $\lambda_k$ to $\approx 1$, reducing CG iterations from $O(\sqrt{\kappa})$ to typically $2\text{--}15$.
 

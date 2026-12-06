@@ -67,7 +67,7 @@ Strictly backward-compatible patch; zero wire-format changes (88-byte `HSK1` sta
 - Eliminate CPU-side `float32 -> float64` widening in CUDA Block Krylov and its pinned ring-buffer slots (`native/hsk_cuda.cuh:2907` currently allocates `sizeof(double)` ring slots), and pipeline the HMT residual pass inside the double-buffered traversal.
 - Add dual CUDA 12 + CUDA 13 Linux wheel support with un-suffixed CUDA 13 runtime preloading.
 
-### 10. `eora_quant_repair` 5–10$\times$ GPU speedup & doc-to-code CI gate
+### 10. `eora_quant_repair` 5–10× GPU speedup & doc-to-code CI gate
 - Default `eora_quant_repair` to tall-oriented FP32 GPU randomized SVD (`svd_method="rsvd"`, `power_iters=3`), cache thin QR-SVD whiteners on `TorchSparseStackActivationSketch` across shared activation streams, add optional `check_finite: bool = True` on `.update()`, and fix low-precision CUDA dtype dispatch.
 - Enforce an automated zero-token AST doc-to-code auditor (`scripts/check_docs_api.py`) in CI.
 

@@ -30,9 +30,9 @@ Drop-in `TruncatedSVD` estimator.
 
 * `mode="certified"`: Batch Block Krylov SVD (`rsvd_certified`).
 * `mode="streaming"`: Backed by `StreamingSketch`, supporting `.partial_fit(X, row_ids=None)`, `.unlearn(X, row_ids=None)`, and `.merge(other)`.
-* **`row_buckets`**: Optional CountSketch row-folding dimension ($\ge \max(4096, 8 k^2)$ where $k =$ `n_components`) for unbounded multi-batch streaming without knowing total rows in advance.
+* **`row_buckets`**: Optional CountSketch row-folding dimension ($\ge \max(4096, 8 k^2)$ where $k$ = `n_components`) for unbounded multi-batch streaming without knowing total rows in advance.
 * **Fitted attributes:**
-  * **`.components_`** : *ndarray of shape (k, n)* — Top-$k$ right singular vectors $V^\top$ (where $k \le$ `n_components`).
+  * **`.components_`** : *ndarray of shape (k, n)* — Top-$k$ right singular vectors $V^\top$ (where $k$ is at most `n_components`).
   * **`.singular_values_`** : *ndarray of shape (k,)* — Singular values of the training data.
   * **`.explained_variance_`** : *ndarray of shape (k,)* — Variance explained by each component.
   * **`.explained_variance_ratio_`** : *ndarray of shape (k,)* — Fraction of total variance explained by each component.

@@ -126,7 +126,7 @@ Full SQL function reference → **[DuckDB SQL API Reference](docs/api_duckdb.md)
 
 ## Memory
 
-- **In-RAM sketch state:** $8 \times (l \cdot m + s \cdot n)$ bytes, where $l = \min(\text{rank} + \text{oversample}, m, n)$ and $s = \min(m, \max(l, \lceil \gamma_{\mathrm{core}} \cdot l \rceil))$ ($\gamma_{\mathrm{core}} =$ `core_factor`). For $m = n = 10{,}000$, `rank = 8`: `6.87 MiB` state.
+- **In-RAM sketch state:** $8 \times (l \cdot m + s \cdot n)$ bytes, where $l = \min(\text{rank} + \text{oversample}, m, n)$ and $s = \min(m, \max(l, \lceil \gamma_{\mathrm{core}} \cdot l \rceil))$ ($\gamma_{\mathrm{core}}$ = `core_factor`). For $m = n = 10{,}000$, `rank = 8`: `6.87 MiB` state.
 - **Serialized `HSK1` blobs:** state + 88-byte header.
 - **Memmap-backed:** raw Fortran-ordered `.yt.f64` / `.w.f64` arrays + `.hsk.json` metadata.
 - **DuckDB:** Each aggregate state holds a full sketch. Per-sketch cap defaults to `1 GiB` (`HSK_MAX_SKETCH_BYTES`, hard limit `3500 MiB`).

@@ -29,7 +29,7 @@ Single-pass, turnstile (insert/delete), mergeable low-rank matrix sketch.
 * **m, n** : *int* — Matrix dimensions ($1 \le m, n \le 2^{31}-1$).
 * **rank** : *int* — Target rank ($\ge 1$).
 * **oversample** : *int, default=10* — Range oversampling parameter; $l = \min(\text{rank} + \text{oversample}, m, n)$.
-* **core_factor** : *float, default=4.0* — Core oversampling multiplier in $[1.0, 16.0]$; $s = \min(m, \max(l, \lceil \gamma_{\mathrm{core}} \cdot l \rceil))$ where $\gamma_{\mathrm{core}} =$ `core_factor`.
+* **core_factor** : *float, default=4.0* — Core oversampling multiplier in $[1.0, 16.0]$; $s = \min(m, \max(l, \lceil \gamma_{\mathrm{core}} \cdot l \rceil))$ where $\gamma_{\mathrm{core}}$ = `core_factor`.
 * **c_factor** : *float, default=8.0* — CountSketch bucket width factor in $[2.0, 64.0]$. Raise on coherent/hub-dominated matrices.
 * **seed** : *int, default=0xC0FFEE* — 64-bit unsigned RNG seed ($0 \le \text{seed} \lt 2^{64}$).
 * **yt, w** : *ndarray or np.memmap, optional* — Pre-allocated writeable Fortran-ordered `float64` arrays of shape `(l, m)` and `(s, n)` for zero-copy external/disk-backed state (`device="cpu"` only). Must pass both or neither.
@@ -147,7 +147,7 @@ hsk.adaptive_rsvd(
 ) -> AdaptiveSVDResult
 ```
 
-Doubles rank starting from $k=8$ until the residual error is $\le \tau_{\mathrm{rel}} \cdot \Vert A \Vert_2$ ($\tau_{\mathrm{rel}} =$ `rel_tol`) or `max_rank` is reached.
+Doubles rank starting from $k=8$ until the residual error is $\le \tau_{\mathrm{rel}} \cdot \Vert A \Vert_2$ ($\tau_{\mathrm{rel}}$ = `rel_tol`) or `max_rank` is reached.
 
 * **rigorous=False** *(default)*: Stops using `residual_spectral_estimate` (tight power-iteration estimate).
 * **rigorous=True**: Stops using the conservative HMT upper bound `bound`.
