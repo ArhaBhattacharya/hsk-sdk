@@ -29,6 +29,8 @@ python -m pip install "hsk-sdk[ml]"          # + sklearn, torch, arrow adapters
 
 Prebuilt wheels for CPython `3.11–3.15` on Linux `x86_64`/`aarch64`, Windows `x64`, and macOS Apple Silicon. No C++ compiler needed.
 
+PyPI distributes CPU wheels; prebuilt Linux CUDA wheels (`manylinux_2_34_x86_64`) are hosted on the [v0.2.0 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.2.0) — see **[Linux CUDA Wheels](docs/installation.md#linux-cuda-wheels-optional-gpu-acceleration)**.
+
 ## Python quickstart
 
 ```python
