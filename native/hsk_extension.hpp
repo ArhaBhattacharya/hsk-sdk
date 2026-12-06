@@ -1,29 +1,21 @@
-// native/hsk_extension.hpp : class the DuckDB generated static loader includes as "hsk_extension.hpp".
-// Implementations live in hsk_duckdb_extension.cpp. CMake must pass INCLUDE_DIR .../native.
+// native/hsk_extension.hpp : DuckDB Stable C Extension API v1 declarations for `hsk`.
+// Completely independent of DuckDB C++ internals (`duckdb.hpp`).
 #pragma once
 
-#include "duckdb.hpp"
-
-#ifndef HSK_USE_LOADER_API
-#if __has_include("duckdb/main/extension/extension_loader.hpp")
-#include "duckdb/main/extension/extension_loader.hpp"
-#define HSK_USE_LOADER_API 1
-#else
-#define HSK_USE_LOADER_API 0
-#endif
+#ifndef DUCKDB_API_EXCLUDE_FUNCTIONS
+#define DUCKDB_API_EXCLUDE_FUNCTIONS
 #endif
 
-namespace duckdb {
+#include "duckdb_c_api/duckdb.h"
 
-class HskExtension : public Extension {
-public:
-#if HSK_USE_LOADER_API
-	void Load(ExtensionLoader &loader) override;
-#else
-	void Load(DuckDB &db) override;
-#endif
-	std::string Name() override;
-	std::string Version() const override;
-};
+#define HSK_DUCKDB_EXTENSION_NAME "hsk"
+#define HSK_DUCKDB_CAPI_VERSION   "v1.2.0"
 
-} // namespace duckdb
+namespace hsk {
+namespace duckdb_capi {
+
+bool RegisterAll(duckdb_connection connection, duckdb_extension_info info,
+                 struct duckdb_extension_access *access) noexcept;
+
+} // namespace duckdb_capi
+} // namespace hsk

@@ -1,53 +1,76 @@
 # Installation
 
-Install the **`hsk`** Python SDK or DuckDB extension for certified randomized SVD and matrix sketching.
+Install the **`hsk`** Python SDK (`v0.2.0`, Python `>= 3.11`) or standalone **DuckDB `2.0.x` LTS** extension for streaming matrix sketching and certified randomized SVD.
 
 > [!NOTE]
-> **Pre-release (`v0.1.1`):** `hsk-sdk` is not yet published to PyPI. Prebuilt binaries are hosted on the [v0.1.1 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.1.1). The distribution name for `pip` is **`hsk-sdk`**, while the Python import name is **`hsk`**. Prebuilt wheel users do **not** need Eigen or a C++ compiler installed.
+> The distribution name for `pip` is **`hsk-sdk`**, while the Python import name is **`hsk`**. Prebuilt wheel users do **not** need Eigen or a C++ compiler installed.
 
 ---
 
 ## Quick Start: Python SDK
 
-### 1. Install the prebuilt wheel
+### 1. Install `hsk-sdk`
 
-Run the command matching your OS (examples shown for **Python 3.12**—replace both instances of `cp312` with `cp39`, `cp310`, `cp311`, or `cp313` to match your interpreter):
+Install from PyPI (CPython **3.11–3.15** on Windows `x64`, Linux `x86_64` & `aarch64`, and macOS Apple Silicon `arm64`):
 
 ```bash
-# Windows (64-bit) — cp312 live-verified
-python -m pip install https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.1.1/hsk_sdk-0.1.1-cp312-cp312-win_amd64.whl
-
-# Linux (x86_64, glibc >= 2.27; modern prebuilt SciPy wheels may require >= 2.28) — cp313 live-verified
-python -m pip install https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.1.1/hsk_sdk-0.1.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
-
-# macOS (Apple Silicon, macOS 11+) — cp312 live-verified
-python -m pip install https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.1.1/hsk_sdk-0.1.1-cp312-cp312-macosx_11_0_arm64.whl
+python -m pip install hsk-sdk
 ```
+
+Optional framework integrations (`hsk.ml`) keep core dependencies strictly `numpy>=1.23` and `scipy>=1.9`:
+
+```bash
+python -m pip install "hsk-sdk[sklearn]"   # scikit-learn>=1.2 adapters
+python -m pip install "hsk-sdk[torch]"     # torch>=2.1 compression / PiSSA / EoRA helpers
+python -m pip install "hsk-sdk[arrow]"     # pyarrow>=14.0 zero-copy RecordBatch ingestion
+python -m pip install "hsk-sdk[ml]"        # all optional ML & Arrow adapters
+```
+
+### Linux CUDA Wheels (Optional GPU Acceleration)
+
+Prebuilt Linux GPU wheels (`hsk_cuda`) are available for **`manylinux_2_34_x86_64`**, CPython **`cp311`–`cp315`**, targeting CUDA architectures **`sm_75` (T4)**, **`sm_80` (A100)**, **`sm_86` (A10G/RTX 30xx)**, and **`sm_89` (L4/RTX 40xx)**.
+
+- **CUDA 13 hosts (e.g., Google Colab):** If your system ships CUDA 13 without CUDA 12 runtime libraries, install the CUDA 12 pip runtime packages:
+  ```bash
+  python -m pip install nvidia-cuda-runtime-cu12 nvidia-cublas-cu12 nvidia-cusolver-cu12
+  ```
+  `hsk` automatically preloads these shared libraries when importing `hsk_cuda`.
+- **DuckDB compatibility:** DuckDB `2.0.1` extensions are identical for CPU and CUDA users (both exchange the universal `HSK1` wire format).
+- **Building CUDA from source:** Pass `-DHSK_BUILD_CUDA=ON` (and `CMAKE_CUDA_ARCHITECTURES="75;80;86;89"`):
+  ```bash
+  CMAKE_ARGS="-DHSK_BUILD_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75;80;86;89 -DHSK_EIGEN_INCLUDE_DIR=/path/to/eigen" python -m pip install .
+  ```
 
 > [!TIP]
 > **Using Jupyter, Google Colab, or multiple Python environments?** Always invoke `python -m pip` with your target interpreter—or use `%pip install ...` inside a notebook—so `pip` installs into the active environment.
 
 <details>
-<summary><strong>Wheel filename reference &amp; offline installation</strong></summary>
+<summary><strong>Wheel filename reference, GitHub Release URLs &amp; offline installation</strong></summary>
 
-#### Supported wheel tags
-Prebuilt wheels follow the format `hsk_sdk-0.1.1-<py>-<py>-<platform>.whl`:
+#### Supported wheel tags (`v0.2.0`)
+Prebuilt wheels follow the format `hsk_sdk-0.2.0-<py>-<py>-<platform>.whl`:
 
-| System | Platform tag | Supported Python tags |
+| System | Platform tag | Supported Python tags (GIL-enabled) |
 |---|---|---|
-| Windows (64-bit) | `win_amd64` | `cp39`, `cp310`, `cp311`, `cp312`, `cp313` |
-| Linux (x86_64, glibc ≥ 2.27; modern SciPy ≥ 2.28) | `manylinux_2_27_x86_64.manylinux_2_28_x86_64` | `cp39`, `cp310`, `cp311`, `cp312`, `cp313` |
-| macOS (Apple Silicon, 11+) | `macosx_11_0_arm64` | `cp39`, `cp310`, `cp311`, `cp312`, `cp313` |
+| Windows (64-bit x64) | `win_amd64` | `cp311`, `cp312`, `cp313`, `cp314`, `cp315` |
+| Windows (ARM64, experimental in CI) | `win_arm64` | `cp311`, `cp312`, `cp313`, `cp314`, `cp315` *(experimental)* |
+| Linux (`x86_64`, glibc ≥ 2.28) | `manylinux_2_28_x86_64` | `cp311`, `cp312`, `cp313`, `cp314`, `cp315` |
+| Linux (`aarch64`, glibc ≥ 2.28) | `manylinux_2_28_aarch64` | `cp311`, `cp312`, `cp313`, `cp314`, `cp315` |
+| macOS (Apple Silicon, 11+) | `macosx_11_0_arm64` | `cp311`, `cp312`, `cp313`, `cp314`, `cp315` |
 
-*No prebuilt wheels exist yet for Intel Macs, Linux `aarch64`, Windows `arm64`, Alpine/`musl` Linux, 32-bit Windows, PyPy, Python 3.14, or Python 3.15 (Python 3.14/3.15 and ARM64 Linux/Windows runners are planned for `v0.2.0`). On unsupported platforms, [build from source](#build-python-sdk-from-source).*
+*Notes:*
+- *Python 3.9 and 3.10 are retired in `v0.2.0` (`requires-python = ">=3.11"`).*
+- *Free-threaded CPython builds (`cp314t`, `cp315t`) are intentionally skipped because `hsk_native` is explicitly GIL-requiring (`StreamingSketch` is not thread-safe for concurrent mutation).*
+- *On Alpine/`musl` Linux, Intel Macs, or PyPy, [build from source](#build-python-sdk-from-source).*
 
-#### Installing from a local download or offline folder
-If you downloaded the `.whl` file manually:
+#### Installing from a GitHub Release or local wheelhouse
+If installing directly from a [v0.2.0 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.2.0) asset or local download (example for Python 3.12):
+
 ```bash
-python -m pip install hsk_sdk-0.1.1-cp312-cp312-win_amd64.whl
+python -m pip install https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.2.0/hsk_sdk-0.2.0-cp312-cp312-win_amd64.whl
 ```
 
-To let `pip` pick the right wheel from a local directory (ensure `numpy>=1.23` and `scipy>=1.9` are already installed or present in `./wheelhouse`):
+To let `pip` pick the matching wheel from a local directory (ensure `numpy>=1.23` and `scipy>=1.9` are already installed or present in `./wheelhouse`):
 ```bash
 python -m pip install --no-index --find-links ./wheelhouse hsk-sdk
 ```
@@ -66,13 +89,13 @@ Get-FileHash <file> -Algorithm SHA256  # Windows
 
 ### 2. Verify the installation
 
-Confirm that the compiled C++ backend loaded (rather than the slower pure-Python fallback) and run a quick randomized SVD check:
+Confirm that the compiled C++ backend loaded (rather than the pure-Python fallback) and run a quick certified Block Krylov SVD check:
 
 ```python
 import numpy as np
 import hsk
 
-print("Backend:", hsk.BACKEND)  # Must print: native
+print("Version:", hsk.__version__, "| Backend:", hsk.BACKEND)  # Must print: 0.2.0 | native
 
 rng = np.random.default_rng(0)
 A = rng.standard_normal((2000, 20)) @ rng.standard_normal((20, 1500))  # exact rank 20
@@ -85,65 +108,98 @@ If `hsk.BACKEND` prints `numpy`, the native module failed to import—see [Troub
 
 ---
 
-## DuckDB Extension
+## DuckDB Extension (`2.0.x` LTS)
 
-> [!WARNING]
-> **Exact DuckDB version required (`v1.1.2`):** Loadable C++ extensions are compiled against a specific DuckDB release and will refuse to load in any other version. Ensure you are running `duckdb==1.1.2`.
+> [!IMPORTANT]
+> **DuckDB `2.0.x` LTS Stable C Extension API v1 (`C_STRUCT`, `v1.2.0`):** Starting in `v0.2.0`, `hsk.duckdb_extension` is compiled against DuckDB's ABI-stable C Extension API v1 (`C_STRUCT` with C API floor `v1.2.0`, CI-verified against **`duckdb==2.0.1`**). Unlike `v0.1.1` (which pinned to DuckDB `v1.1.2`'s internal C++ ABI), the `C_STRUCT` binary loads across DuckDB releases supporting Stable C API `v1.2.0+` (`2.0.x` LTS).
 
 ### 1. Download and rename
 
-All three DuckDB `v1.1.2` binaries (`hsk-Windows.duckdb_extension`, `hsk-Linux.duckdb_extension`, `hsk-macOS.duckdb_extension`) are attached directly to the [v0.1.1 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.1.1). The Linux binary targets `linux_amd64_gcc4` (matching official Linux `duckdb==1.1.2` Python wheels and CLI). DuckDB derives the extension entry point from its **filename**, so the downloaded asset **must be renamed to `hsk.duckdb_extension`**.
+Standalone extension binaries are attached to the [v0.2.0 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.2.0). Because DuckDB derives the C API entrypoint symbol (`hsk_init_c_api`) from the **filename**, the downloaded asset **must be renamed to `hsk.duckdb_extension`**:
 
 ```powershell
-# Windows (64-bit)
-Invoke-WebRequest -Uri "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.1.1/hsk-Windows.duckdb_extension" -OutFile hsk.duckdb_extension
+# Windows (64-bit x64 -> windows_amd64)
+Invoke-WebRequest -Uri "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.2.0/hsk-Windows.duckdb_extension" -OutFile hsk.duckdb_extension
 ```
 
 ```bash
-# Linux (x86_64)
-curl -fL "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.1.1/hsk-Linux.duckdb_extension" -o hsk.duckdb_extension
+# Linux (x86_64 -> linux_amd64)
+curl -fL "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.2.0/hsk-Linux.duckdb_extension" -o hsk.duckdb_extension
 
-# macOS (Apple Silicon, arm64)
-curl -fL "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.1.1/hsk-macOS.duckdb_extension" -o hsk.duckdb_extension
+# Linux (ARM64 -> linux_arm64)
+curl -fL "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.2.0/hsk-Linux-arm64.duckdb_extension" -o hsk.duckdb_extension
+
+# macOS (Apple Silicon -> osx_arm64)
+curl -fL "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.2.0/hsk-macOS.duckdb_extension" -o hsk.duckdb_extension
 ```
 
 ### 2. Load and verify
 
-Because the `v0.1.1` binary is unsigned, enable unsigned extensions when connecting:
+Because GitHub Release binaries are unsigned, enable unsigned extensions when connecting:
 
-**From Python (`pip install duckdb==1.1.2`):**
+**From Python (`python -m pip install "duckdb==2.0.1"`):**
 ```python
 import duckdb
 
 con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
 con.execute("LOAD 'C:/path/to/hsk.duckdb_extension'")
 
-# Verify sketching and SVD
 con.execute("""
     CREATE TABLE e AS
-    SELECT (i % 1000)::BIGINT r, ((i*7) % 500)::BIGINT c, (i % 13)::DOUBLE v
+    SELECT
+        (i % 1000)::BIGINT AS r,
+        ((i * 7) % 500)::BIGINT AS c,
+        (i % 13)::DOUBLE AS v,
+        (i % 4)::INTEGER AS part
     FROM range(100000) t(i);
 """)
-print(con.execute("SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) IS NOT NULL FROM e;").fetchone())
-# Expected: (True,)
 
+# 1) 7-arg default hsk_sketch_agg (oversample=10, core_factor=4.0, c_factor=8.0)
+blob7 = con.execute(
+    "SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) FROM e;"
+).fetchone()[0]
+print("7-arg blob bytes:", len(blob7))
+
+# 2) 10-arg custom hyperparameter hsk_sketch_agg (oversample=16, core_factor=4.0, c_factor=16.0)
+blob10 = con.execute(
+    "SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT, 16, 4.0, 16.0) FROM e;"
+).fetchone()[0]
+print("10-arg blob bytes:", len(blob10))
+
+# 3) Partition merge via hsk_sketch_merge_agg (aggregate) or hsk_sketch_merge (2-arg scalar)
+merged = con.execute("""
+    WITH shards AS (
+        SELECT part, hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) AS sk
+        FROM e GROUP BY part
+    )
+    SELECT hsk_sketch_merge_agg(sk) FROM shards;
+""").fetchone()[0]
+
+# 4) Primary non-constant SQL SVD path: UNNEST(hsk_sketch_svd_list(s.sk, k), recursive := true)
 print(con.execute("""
-    WITH s AS (SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) sk FROM e)
-    SELECT t.component_idx, t.singular_value FROM s, LATERAL hsk_sketch_svd(s.sk, 5) t;
+    WITH s AS (SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) AS sk FROM e),
+         u AS (SELECT UNNEST(hsk_sketch_svd_list(s.sk, 5), recursive := true) FROM s)
+    SELECT component_idx, singular_value
+    FROM u;
 """).fetchall())
-# Expected: 5 rows with singular values in descending order
+
+# 5) Constant-blob table function path: hsk_sketch_svd(?, k)
+print(con.execute(
+    "SELECT component_idx, singular_value FROM hsk_sketch_svd(?, 5);",
+    [merged],
+).fetchall())
 ```
 
-**From the DuckDB CLI (`duckdb -unsigned`):**
+**From the DuckDB `2.0.x` CLI (`duckdb -unsigned`):**
 ```sql
 LOAD '/path/to/hsk.duckdb_extension';
 
 CREATE TABLE e AS
-SELECT (i % 1000)::BIGINT r, ((i*7) % 500)::BIGINT c, (i % 13)::DOUBLE v
+SELECT (i % 1000)::BIGINT AS r, ((i * 7) % 500)::BIGINT AS c, (i % 13)::DOUBLE AS v
 FROM range(100000) t(i);
 
-WITH s AS (SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) sk FROM e)
-SELECT t.component_idx, t.singular_value FROM s, LATERAL hsk_sketch_svd(s.sk, 5) t;
+WITH s AS (SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) AS sk FROM e)
+SELECT UNNEST(hsk_sketch_svd_list(s.sk, 5), recursive := true) FROM s;
 ```
 
 ---
@@ -152,20 +208,20 @@ SELECT t.component_idx, t.singular_value FROM s, LATERAL hsk_sketch_svd(s.sk, 5)
 
 ### Requirements
 
-| Component | Python Wheel | DuckDB Extension |
+| Component | Python Wheel | Standalone DuckDB Extension |
 |---|---|---|
 | **Compiler & Build** | C++17 compiler, CMake ≥ 3.15 | C++17 compiler, CMake ≥ 3.15 |
-| **Dependencies** | Eigen ≥ 3.3 (CI uses `3.4.0`), `numpy>=1.23`, `scipy>=1.9` | Eigen ≥ 3.3 (CI uses `3.4.0`), DuckDB `v1.1.2` source tree |
-| **Python** | 3.9 – 3.13 (3.14 & 3.15 unbuilt; planned for `v0.2.0`) | Optional (only if driving DuckDB via Python) |
+| **Dependencies** | Eigen ≥ 3.3 (CI uses `3.4.0`), `numpy>=1.23`, `scipy>=1.9` | Eigen ≥ 3.3 (fetched automatically if needed), Python 3 (for footer script) |
+| **DuckDB Source Needed?** | N/A | **No** — vendored Stable C API v1 headers live in `native/duckdb_c_api/` |
+| **Python** | CPython 3.11 – 3.15 (GIL-requiring) | Any Python 3 interpreter (runs `scripts/append_extension_metadata.py`) |
 
 ### Build Python SDK from source
 
-Prebuilt wheel users do not need Eigen or a C++ compiler installed. The C++ headers require **Eigen ≥ 3.3** (`3.4.0` is used in CI and CMake `FetchContent`). Only `pyproject.toml` Python source/wheel builds require Eigen to already be available unless installed system-wide via CMake's `find_package(Eigen3)`, because `pyproject.toml` sets `HSK_FETCH_EIGEN=OFF` (standalone CMake SDK and DuckDB extension builds default to `HSK_FETCH_EIGEN=ON`).
+`pyproject.toml` sets `HSK_FETCH_EIGEN=OFF` for reproducible offline-safe wheel builds, so either have Eigen `>= 3.3` installed system-wide or pass `-DHSK_EIGEN_INCLUDE_DIR=<dir>`:
 
 ```bash
 # Linux / macOS
 git clone https://github.com/ArhaBhattacharya/hsk-sdk.git && cd hsk-sdk
-# Optional: run `git checkout v0.1.1` to match the release tag
 git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git /tmp/eigen
 CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=/tmp/eigen" python -m pip install .
 ```
@@ -178,24 +234,22 @@ $env:CMAKE_ARGS = "-DHSK_EIGEN_INCLUDE_DIR=C:/src/eigen"
 python -m pip install .
 ```
 
-To build a redistributable wheel instead of installing directly (or for offline builds with pre-installed `scikit-build-core pybind11 numpy scipy`):
+To build a redistributable wheel offline (with pre-installed `scikit-build-core pybind11 numpy scipy`):
 ```bash
 CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=/path/to/eigen" python -m pip wheel . --no-build-isolation --no-deps -w dist/
 ```
 
-### Build DuckDB extension from source
+### Build standalone DuckDB `2.0.x` LTS extension from source
 
-> [!NOTE]
-> Compiling DuckDB from source is resource-intensive (CI allows up to 2 hours). CMake defaults to `HSK_FETCH_EIGEN=ON`, so it will use a system Eigen `>= 3.3` installation, `-DHSK_EIGEN_INCLUDE_DIR=<dir>`, or download Eigen `3.4.0` automatically.
+Because `v0.2.0` targets DuckDB's **Stable C Extension API v1** (`native/duckdb_c_api/duckdb_extension.h`), building `hsk.duckdb_extension` takes **seconds** and requires **no DuckDB repository checkout**:
 
 ```bash
-git clone --depth 1 --branch v1.1.2 https://github.com/duckdb/duckdb.git ~/duckdb
-# On Linux (GCC 13+ / matching official duckdb==1.1.2 linux_amd64_gcc4 ABI):
-export CXXFLAGS="-include cstdint -D_GLIBCXX_USE_CXX11_ABI=0"
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHSK_DUCKDB_SOURCE_DIR=$HOME/duckdb
-cmake --build build --config Release --target duckdb_hsk --parallel
-# Output: build/duckdb-build/extension/hsk/hsk.duckdb_extension (already named properly)
+cmake -S . -B build-ext -DCMAKE_BUILD_TYPE=Release -DHSK_BUILD_DUCKDB_EXTENSION=ON
+cmake --build build-ext --config Release --target duckdb_hsk --parallel 4
+# Output: build-ext/hsk.duckdb_extension (with 512-byte C_STRUCT / v1.2.0 metadata footer attached)
 ```
+
+*(Optional CMake flags: `-DHSK_FETCH_EIGEN=OFF -DHSK_EIGEN_INCLUDE_DIR=/path/to/eigen` for offline builds, or `-DHSK_DUCKDB_PLATFORM=linux_amd64|linux_arm64|osx_arm64|osx_amd64|windows_amd64|windows_arm64` when cross-compiling.)*
 
 ---
 
@@ -206,43 +260,30 @@ cmake --build build --config Release --target duckdb_hsk --parallel
 | Symptom | Cause & Fix |
 |---|---|
 | `pip show hsk` returns *not found* | The package name is `hsk-sdk`, not `hsk`, or `pip` points to a different Python environment. Run `python -m pip show -f hsk-sdk`. |
-| `No matching distribution found` / `not a supported wheel` | Either no wheel exists for your OS/architecture (e.g., Intel Mac, Linux `aarch64`, Windows `arm64`, Python 3.14/3.15), or `pip` is outdated. Upgrade `pip` (`python -m pip install --upgrade pip`) so it recognizes `manylinux_2_27` / `manylinux_2_28` and `macosx_11_0` tags. |
-| `404` when installing from a GitHub Release URL | Check the URL path (`/releases/download/v0.1.1/...`), or if accessing a private fork, download the asset via your browser while signed in to GitHub and install the local file. |
+| `No matching distribution found` / `not a supported wheel` | Check that you are running **CPython 3.11–3.15** (standard GIL-enabled interpreter, not free-threaded `3.14t`/`3.15t` or EOL Python 3.9/3.10) and upgrade `pip` (`python -m pip install --upgrade pip`). |
 | `hsk.BACKEND` prints `numpy` | The C++ extension failed to load and fell back to pure Python. Run `import hsk.hsk_native` to inspect the import error, or set `HSK_BACKEND=native` before importing to raise a hard error. |
-| Extension fails to load with a version mismatch | Your DuckDB version is not `1.1.2`. Install `duckdb==1.1.2` or use the `v1.1.2` CLI. |
 | Extension refuses to load as *unsigned* | Initialize DuckDB with `config={"allow_unsigned_extensions": "true"}` or launch the CLI with `duckdb -unsigned`. |
-| Extension loads, but entry point is not found | Rename the binary to `hsk.duckdb_extension`. |
+| Extension loads, but entry point `*_init_c_api` is not found | Rename the downloaded binary to `hsk.duckdb_extension`. |
+| Non-constant column rejected by `hsk_sketch_svd(s.sk, 5)` | Under Stable C API v1, `hsk_sketch_svd(blob, k)` is a constant-parameter table function. For table/CTE columns, use `SELECT UNNEST(hsk_sketch_svd_list(s.sk, 5), recursive := true) FROM s;`. |
 
 ### Runtime & Usage Caveats
 
 | Behavior / Error | Explanation |
 |---|---|
-| `Binder Error: No function matches ... hsk_sketch_agg(..., INTEGER)` | The `seed` argument requires `UBIGINT` and DuckDB does not implicitly cast `INTEGER`. Cast explicitly: `42::UBIGINT`. |
-| `argument 'm' must be a constant expression` (also `n`, `rank`, `seed`) | Dimension, rank, and seed parameters must be literal constants rather than column references. |
+| `Binder Error: No function matches ... hsk_sketch_agg` | Ensure `seed` is cast to `UBIGINT` (`42::UBIGINT`). For the 10-arg overload, pass `(r, c, v, m, n, rank, seed::UBIGINT, oversample::INTEGER, core_factor::DOUBLE, c_factor::DOUBLE)`. |
+| `sketch parameters ... must be constant within each group` | Hyperparameters `(m, n, rank, seed, oversample, core_factor, c_factor)` must not be `NULL` or vary across rows in an aggregate group. |
 | `sketch would need N bytes, above the limit` | Sketch size exceeds the default `1 GiB` per-sketch cap. Reduce `m`, `n`, or `rank`, or increase `HSK_MAX_SKETCH_BYTES` (hard cap: `3500 MiB`). |
-| Binary blob interoperability | The native Python backend and DuckDB extension share the `HSK1` binary sketch format; `SplitMix64` makes blobs designed to be reproducible across compilers and little-endian OSes, though cross-OS blob exchange is not yet CI-verified. The pure-Python `numpy` fallback uses a different RNG and cannot read, write, or merge `HSK1` blobs. Sketches only merge when `(m, n, rank, seed, oversample, core_factor, c_factor)` match (DuckDB hardcodes `c_factor = 8.0`, `oversample = 10`, and `core_factor = 4.0`). |
+| Binary blob interoperability | Native Python and DuckDB `2.0.x` share the 88-byte `HSK1` binary format with cross-OS parity verified in CI across Linux, Windows, and macOS. Sketches merge iff all 7 parameters `(m, n, rank, oversample, core_factor, c_factor, seed)` match. The pure-Python `numpy` fallback cannot read, write, or merge `HSK1` blobs. |
 
 ---
 
-## Release & Platform Support Matrix
+## Release & Platform Support Matrix (`v0.2.0`)
 
-The `v0.1.1` release artifacts are built from the `v0.1.1` git tag (or CI release workflow). All 18 artifacts (15 Python wheels + 3 DuckDB `v1.1.2` extensions) pass CI tests, and real-hardware runs verify Windows, Linux, and macOS Apple Silicon binaries.
+`.github/workflows/release.yml` builds, tests, and cross-verifies Python wheels, standalone DuckDB `2.0.x` LTS extensions, and cross-OS `HSK1` round-trips, publishing release wheels to PyPI via Trusted Publishing on published GitHub Releases:
 
-| Component | Verification Status | Notes |
+| Component | Runners / Targets | Verification Scope |
 |---|---|---|
-| **Windows x64, Python 3.12** wheel | **CI-tested + Live-verified** | Tested in CI (`hsk.BACKEND == 'native'` + `pytest tests/test_core_priorities.py`) and live-verified on Windows hardware |
-| Windows x64, Python 3.9–3.11, 3.13 wheels | **CI-tested** | Built and tested in CI with `hsk.BACKEND == 'native'` and `pytest tests/test_core_priorities.py` |
-| **Linux `x86_64` (`manylinux`), Python 3.13** wheel | **CI-tested + Live-verified** | Tested in CI (`hsk.BACKEND == 'native'` + `pytest tests/test_core_priorities.py`) and live-verified on Linux hardware (CachyOS / glibc 2.44) and Python 3.13.18 (Google Colab) |
-| Linux `x86_64` (`manylinux`), Python 3.9–3.12 wheels | **CI-tested** | Built and tested in CI with `hsk.BACKEND == 'native'` and `pytest tests/test_core_priorities.py` |
-| **macOS `arm64`, Python 3.12** wheel | **CI-tested + Live-verified** | Built and tested in CI (`hsk.BACKEND == 'native'` + `pytest tests/test_core_priorities.py`) and live-verified on Apple Silicon hardware |
-| macOS `arm64`, Python 3.9–3.11, 3.13 wheels | **CI-tested** | Built and tested in CI with `hsk.BACKEND == 'native'` and `pytest tests/test_core_priorities.py` |
-| **DuckDB extension, Windows x64 (`v1.1.2`)** | **CI-tested + Live-verified** | CI-tested against `duckdb==1.1.2` (`LOAD`, `hsk_sketch_agg`, `hsk_sketch_svd`) and live-verified on Windows hardware |
-| **DuckDB extension, Linux `x86_64` (`v1.1.2`)** | **CI-tested + Live-verified** | Targets `linux_amd64_gcc4` (matching official Linux `duckdb==1.1.2` Python wheels and CLI); CI-tested against `duckdb==1.1.2` and live-verified on Linux hardware (CachyOS / glibc 2.44) |
-| **DuckDB extension, macOS `arm64` (`v1.1.2`)** | **CI-tested + Live-verified** | CI-tested against `duckdb==1.1.2` (`LOAD`, `hsk_sketch_agg`, `hsk_sketch_svd`) and live-verified on Apple Silicon hardware |
-| Python 3.14 & 3.15 | Not built | Unbuilt / planned for `v0.2.0` (source build untested) |
-
-### CI Artifacts Fallback
-
-All `v0.1.1` binaries (15 wheels and 3 DuckDB extensions) are attached directly to the [v0.1.1 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.1.1). For unreleased `main` builds, download the zipped artifacts from a [Release workflow run](https://github.com/ArhaBhattacharya/hsk-sdk/actions/workflows/release.yml) (requires GitHub sign-in; artifacts expire after the repository retention window):
-* `wheels-windows-latest`, `wheels-ubuntu-latest`, `wheels-macos-latest`
-* `duckdb-extension-Windows`, `duckdb-extension-Linux`, `duckdb-extension-macOS`
+| **Python wheels (`cp311–cp315`, GIL-requiring)** | `ubuntu-latest` (`x86_64`), `ubuntu-24.04-arm` (`aarch64`), `windows-latest` (`x64`), `macos-latest` (`arm64`) | Built via `cibuildwheel@v4.3.5` and tested with `hsk.BACKEND == 'native'` + `pytest tests/test_core_priorities.py` |
+| **Python wheels (Windows ARM64)** | `windows-11-arm` (`win_arm64`) | Experimental in `cibuildwheel` (`continue-on-error: true` in release CI) |
+| **DuckDB `2.0.x` LTS C API v1 extension** | `Linux` (`linux_amd64`), `Linux-arm64` (`linux_arm64`), `Windows` (`windows_amd64`), `macOS` (`osx_arm64`) | Standalone `C_STRUCT` (`v1.2.0`) shared binary smoke-tested against `duckdb==2.0.1` (`7-arg` & `10-arg` `hsk_sketch_agg`, `hsk_sketch_merge`, `hsk_sketch_merge_agg`, `UNNEST(hsk_sketch_svd_list(...), recursive := true)`, `k=999` clamp, `hsk_sketch_svd`) |
+| **Cross-OS `HSK1` round-trip (`cross-os-hsk1-roundtrip`)** | Linux $\leftrightarrow$ Windows $\leftrightarrow$ macOS, Python $\leftrightarrow$ DuckDB `2.0.1` | Verifies bit-identical single-pass `HSK1` serialization and numerical SVD parity across cross-OS merged shards |

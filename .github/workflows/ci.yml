@@ -1,0 +1,240 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.os }}, cp312)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep push/PR CI strictly on x64 / macOS default runners (no ARM runners here).
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set Eigen path
+        id: eigen
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            echo "dir=C:/eigen-src" >> "${GITHUB_OUTPUT}"
+          else
+            echo "dir=/tmp/eigen" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Clone Eigen 3.4.0
+        shell: bash
+        run: |
+          rm -rf "${{ steps.eigen.outputs.dir }}"
+          git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git "${{ steps.eigen.outputs.dir }}"
+
+      - name: Build and run C++17 ctest
+        shell: bash
+        run: |
+          cmake -S . -B build-cpp \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHSK_FETCH_EIGEN=OFF \
+            -DHSK_BUILD_DUCKDB_EXTENSION=OFF \
+            -DHSK_BUILD_PYTHON=OFF \
+            -DHSK_BUILD_TESTS=ON \
+            -DHSK_EIGEN_INCLUDE_DIR="${{ steps.eigen.outputs.dir }}"
+          cmake --build build-cpp --config Release --parallel 4
+          ctest --test-dir build-cpp --output-on-failure -C Release
+
+      - name: Build standalone DuckDB C API v1 extension
+        shell: bash
+        run: |
+          cmake -S . -B build-duckdb-ext \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHSK_FETCH_EIGEN=OFF \
+            -DHSK_BUILD_DUCKDB_EXTENSION=ON \
+            -DHSK_BUILD_PYTHON=OFF \
+            -DHSK_BUILD_TESTS=OFF \
+            -DHSK_EIGEN_INCLUDE_DIR="${{ steps.eigen.outputs.dir }}"
+          cmake --build build-duckdb-ext --config Release --target duckdb_hsk --parallel 4
+          ls -lh build-duckdb-ext/hsk.duckdb_extension
+
+      - name: Install build and test dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            "scikit-build-core>=0.10" \
+            "pybind11>=2.12" \
+            "numpy>=1.23" \
+            "scipy>=1.9" \
+            "pytest>=7" \
+            --only-binary=duckdb "duckdb==2.0.1"
+
+      - name: Build and install hsk wheel (native)
+        shell: bash
+        env:
+          CMAKE_ARGS: -DHSK_EIGEN_INCLUDE_DIR=${{ steps.eigen.outputs.dir }}
+        run: |
+          python -m pip install . --no-build-isolation --no-deps -v
+
+      - name: Verify package layout and compatibility shim
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib
+          import hsk
+          from service import engine
+
+          assert hsk.__version__ == "0.2.0", f"Expected 0.2.0, got {hsk.__version__}"
+          assert hsk.BACKEND == "native", f"Expected native backend, got {hsk.BACKEND}"
+          pkg_dir = pathlib.Path(hsk.__file__).parent
+          assert (pkg_dir / "py.typed").is_file(), "Missing py.typed in installed hsk package"
+          assert engine.StreamingSketch is hsk.StreamingSketch
+          assert engine._Params is hsk.engine._Params
+          print("Verified native package layout:", pkg_dir)
+          PY
+
+      - name: Smoke-test DuckDB 2.0.1 C API v1 extension & Python HSK1 parity
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib
+          import duckdb
+          import numpy as np
+          import pytest
+          import hsk
+
+          ext_path = pathlib.Path("build-duckdb-ext/hsk.duckdb_extension").resolve()
+          assert ext_path.is_file(), f"Missing built extension at {ext_path}"
+
+          con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+          print("DuckDB version:", duckdb.__version__, "| platform:", con.execute("PRAGMA platform").fetchall())
+          con.execute(f"LOAD '{ext_path.as_posix()}'")
+
+          con.execute("""
+              CREATE TABLE e AS
+              SELECT
+                  (i % 200)::BIGINT AS r,
+                  ((i * 7) % 120)::BIGINT AS c,
+                  (((i % 13) - 6) * 0.5)::DOUBLE AS v,
+                  (i % 3)::INTEGER AS part
+              FROM range(12000) t(i);
+          """)
+
+          # 1. 7-arg default hsk_sketch_agg vs Python StreamingSketch bit-exact single-thread parity
+          con.execute("SET threads = 1;")
+          sql_blob_7 = con.execute(
+              "SELECT hsk_sketch_agg(r, c, v, 200, 120, 6, 42::UBIGINT) FROM e;"
+          ).fetchone()[0]
+          assert isinstance(sql_blob_7, bytes)
+
+          rows_np = np.arange(12000, dtype=np.int64) % 200
+          cols_np = (np.arange(12000, dtype=np.int64) * 7) % 120
+          vals_np = ((np.arange(12000, dtype=np.int64) % 13) - 6) * 0.5
+          py_sk7 = hsk.StreamingSketch(200, 120, rank=6, seed=42)
+          py_sk7.update_coo(rows_np, cols_np, vals_np)
+          assert sql_blob_7 == py_sk7.to_bytes(), "Single-thread 7-arg SQL HSK1 blob must match Python byte-for-byte"
+
+          # 2. 10-arg custom hyperparameter hsk_sketch_agg
+          con.execute("SET threads = 4;")
+          sql_blob_10 = con.execute(
+              "SELECT hsk_sketch_agg(r, c, v, 200, 120, 6, 42::UBIGINT, 14, 5.0, 16.0) FROM e;"
+          ).fetchone()[0]
+          hdr10 = hsk.StreamingSketch.inspect_bytes(sql_blob_10)
+          assert (hdr10["oversample"], hdr10["core_factor"], hdr10["c_factor"]) == (14, 5.0, 16.0), hdr10
+          py_sk10 = hsk.StreamingSketch(200, 120, rank=6, oversample=14, core_factor=5.0, c_factor=16.0, seed=42)
+          py_sk10.update_coo(rows_np, cols_np, vals_np)
+          np.testing.assert_allclose(
+              hsk.StreamingSketch.from_bytes(sql_blob_10).finalize(6).S,
+              py_sk10.finalize(6).S,
+              rtol=1e-11,
+              atol=1e-11,
+          )
+
+          # 3. 2-arg scalar hsk_sketch_merge & 1-arg aggregate hsk_sketch_merge_agg across partitions
+          merged_agg_blob = con.execute("""
+              WITH shards AS (
+                  SELECT part, hsk_sketch_agg(r, c, v, 200, 120, 6, 42::UBIGINT) AS sk
+                  FROM e GROUP BY part
+              )
+              SELECT hsk_sketch_merge_agg(sk) FROM shards;
+          """).fetchone()[0]
+          merged_scalar_blob = con.execute("""
+              WITH s0 AS (SELECT hsk_sketch_agg(r, c, v, 200, 120, 6, 42::UBIGINT) AS sk FROM e WHERE part = 0),
+                   s1 AS (SELECT hsk_sketch_agg(r, c, v, 200, 120, 6, 42::UBIGINT) AS sk FROM e WHERE part != 0)
+              SELECT hsk_sketch_merge(s0.sk, s1.sk) FROM s0, s1;
+          """).fetchone()[0]
+          s_ref = py_sk7.finalize(6).S
+          np.testing.assert_allclose(hsk.StreamingSketch.from_bytes(merged_agg_blob).finalize(6).S, s_ref, rtol=1e-11)
+          np.testing.assert_allclose(hsk.StreamingSketch.from_bytes(merged_scalar_blob).finalize(6).S, s_ref, rtol=1e-11)
+
+          # 4. Primary non-constant SQL SVD path: UNNEST(hsk_sketch_svd_list(s.sk, k), recursive := true) + k=999 clamp
+          svd_rows = con.execute("""
+              WITH s AS (SELECT hsk_sketch_agg(r, c, v, 200, 120, 6, 42::UBIGINT) AS sk FROM e)
+              SELECT UNNEST(hsk_sketch_svd_list(s.sk, 5), recursive := true) FROM s;
+          """).fetchall()
+          assert len(svd_rows) == 5, f"Expected 5 SVD components, got {len(svd_rows)}"
+          assert [row[0] for row in svd_rows] == [0, 1, 2, 3, 4]
+          assert len(svd_rows[0][2]) == 200 and len(svd_rows[0][3]) == 120
+          np.testing.assert_allclose([row[1] for row in svd_rows], s_ref[:5], rtol=1e-11)
+
+          svd_clamped = con.execute("""
+              WITH s AS (SELECT hsk_sketch_agg(r, c, v, 200, 120, 6, 42::UBIGINT) AS sk FROM e)
+              SELECT UNNEST(hsk_sketch_svd_list(s.sk, 999), recursive := true) FROM s;
+          """).fetchall()
+          assert len(svd_clamped) == 6, f"Expected k=999 clamped to rank=6, got {len(svd_clamped)}"
+
+          # Multi-row group test for hsk_sketch_svd_list (exercises outer/inner list reserve across rows)
+          grouped_svd = con.execute("""
+              WITH shards AS (
+                  SELECT part, hsk_sketch_agg(r, c, v, 200, 120, 6, 42::UBIGINT) AS sk
+                  FROM e GROUP BY part
+              ),
+              u AS (
+                  SELECT part, UNNEST(hsk_sketch_svd_list(sk, 4), recursive := true)
+                  FROM shards
+              )
+              SELECT part, singular_value AS sv FROM u ORDER BY part, component_idx;
+          """).fetchall()
+          assert len(grouped_svd) == 12
+
+          # 5. Constant-blob table function hsk_sketch_svd(?, k) + k=999 clamp
+          tbl_rows = con.execute("SELECT * FROM hsk_sketch_svd(?, 5);", [sql_blob_7]).fetchall()
+          assert len(tbl_rows) == 5
+          np.testing.assert_allclose([r[1] for r in tbl_rows], s_ref[:5], rtol=1e-11)
+          tbl_clamped = con.execute("SELECT * FROM hsk_sketch_svd(?, 999);", [sql_blob_7]).fetchall()
+          assert len(tbl_clamped) == 6
+
+          # 6. Empty group NULL & C++ exception boundary checks
+          empty_res = con.execute(
+              "SELECT hsk_sketch_agg(r, c, v, 200, 120, 6, 42::UBIGINT) FROM e WHERE 1=0;"
+          ).fetchone()[0]
+          assert empty_res is None
+          with pytest.raises(duckdb.Error):
+              con.execute("SELECT * FROM hsk_sketch_svd(?, 0);", [sql_blob_7]).fetchall()
+          with pytest.raises(duckdb.Error):
+              con.execute("SELECT hsk_sketch_merge(?, ?);", [sql_blob_7, sql_blob_10]).fetchall()
+
+          con.close()
+          print("DuckDB 2.0.1 C API v1 smoke test & Python HSK1 parity passed!")
+          PY
+
+      - name: Run pytest (HSK_BACKEND=native)
+        shell: bash
+        env:
+          HSK_BACKEND: native
+        run: python -m pytest -v
+
+      - name: Run pytest (HSK_BACKEND=numpy)
+        shell: bash
+        env:
+          HSK_BACKEND: numpy
+        run: python -m pytest -v

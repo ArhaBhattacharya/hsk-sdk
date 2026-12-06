@@ -1,27 +1,8 @@
 # pyproject.toml : offline-capable wheel build for the hsk Python SDK (scikit-build-core + pybind11).
 #
-# NOT BUILT. The sandbox could not reach PyPI or Eigen.
-#
-# Wheel layout: hsk/__init__.py, hsk/engine.py, hsk/hsk_native.*.so
-# `wheel.packages = []` is deliberate: the Python files come from service/engine.py via CMake
-# install() rules, so the install name does not depend on the directory name.
-#
-# Add this block to the repo-root CMakeLists.txt, after the `hsk::sdk` target is defined:
-#
-#   option(HSK_BUILD_PYTHON "Build the hsk_native Python module" OFF)
-#   if(HSK_BUILD_PYTHON)
-#     find_package(pybind11 CONFIG REQUIRED)
-#     pybind11_add_module(hsk_native MODULE native/bindings.cpp)
-#     target_link_libraries(hsk_native PRIVATE hsk::sdk)
-#     target_compile_definitions(hsk_native PRIVATE EIGEN_MPL2_ONLY)
-#     install(TARGETS hsk_native LIBRARY DESTINATION hsk)
-#     install(FILES service/engine.py DESTINATION hsk)
-#     file(WRITE "${CMAKE_BINARY_DIR}/hsk_init.py" "from .engine import *  # noqa\n")
-#     install(FILES "${CMAKE_BINARY_DIR}/hsk_init.py" DESTINATION hsk RENAME __init__.py)
-#   endif()
-#
-# Also wrap the existing `install(FILES ".../hybrid_sketch.hpp" DESTINATION include/hsk)` line in
-# `if(NOT HSK_BUILD_PYTHON)`, so the wheel does not carry a stray include/ tree.
+# Wheel layout: hsk/__init__.py, hsk/engine.py, hsk/nystrom.py, hsk/ml/*, hsk/py.typed, hsk/hsk_native.*
+# Pure-Python files come from `src/hsk` via `wheel.packages = ["src/hsk"]`, while CMake compiles and
+# installs `hsk_native` directly into `hsk/`.
 #
 # Fully offline build (no network at any step):
 #   1. Pre-install: pip install scikit-build-core pybind11 numpy scipy   (from a local wheelhouse)
@@ -35,14 +16,21 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "hsk-sdk"
-version = "0.1.1"
+version = "0.2.0"
 description = "Streaming, mergeable, zero-copy low-rank sketches (CountSketch + SRHT) with a native Eigen core"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 dependencies = ["numpy>=1.23", "scipy>=1.9"]
 classifiers = [
   "Programming Language :: C++",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Scientific/Engineering :: Mathematics",
 ]
 
@@ -53,16 +41,39 @@ Issues = "https://github.com/ArhaBhattacharya/hsk-sdk/issues"
 [project.optional-dependencies]
 test = ["pytest>=7"]
 dev = ["pytest>=7", "scikit-learn>=1.2"]
+sklearn = ["scikit-learn>=1.2"]
+torch = ["torch>=2.1"]
+arrow = ["pyarrow>=14.0"]
+ml = ["scikit-learn>=1.2", "torch>=2.1", "pyarrow>=14.0"]
 
 [tool.scikit-build]
 minimum-version = "0.10"
 cmake.version = ">=3.15"
 cmake.build-type = "Release"
 build-dir = "build/{wheel_tag}"
-wheel.packages = []
+wheel.packages = ["src/hsk"]
 wheel.expand-macos-universal-tags = true
-sdist.include = ["native/*", "service/*", "CMakeLists.txt", "README.md"]
-sdist.exclude = ["temp/*", "ROADMAP_1.md", "AGENTS.md", "demo/*", "artifacts/*", "wheelhouse/*", "dist/*", "dist-ext/*"]
+sdist.include = [
+  "LICENSE",
+  "CITATION.cff",
+  "native/**",
+  "scripts/append_extension_metadata.py",
+  "src/hsk/**",
+  "service/*",
+  "docs/**",
+  "CMakeLists.txt",
+  "README.md",
+  "ROADMAP.md",
+]
+sdist.exclude = [
+  "build/*",
+  "build/**",
+  "artifacts/*",
+  "artifacts/**",
+  "wheelhouse/*",
+  "dist/*",
+  "dist-ext/*",
+]
 
 [tool.scikit-build.cmake.define]
 HSK_BUILD_PYTHON = "ON"

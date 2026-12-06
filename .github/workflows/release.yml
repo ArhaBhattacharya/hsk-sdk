@@ -2,6 +2,9 @@ name: Release
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - "v*"
   release:
     types: [published]
 
@@ -12,10 +15,23 @@ jobs:
   wheels:
     name: Wheels (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # Note: `windows-11-arm` is currently experimental in cibuildwheel; keep standard x64/macOS arm64/Linux arm64 strict.
+    continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            experimental: false
+          - os: ubuntu-24.04-arm
+            experimental: false
+          - os: windows-latest
+            experimental: false
+          # Experimental in cibuildwheel (ARM64 Windows Python/wheel toolchain availability may vary):
+          - os: windows-11-arm
+            experimental: true
+          - os: macos-latest
+            experimental: false
     steps:
       - uses: actions/checkout@v4
 
@@ -25,19 +41,21 @@ jobs:
 
       # pyproject.toml sets HSK_FETCH_EIGEN=OFF, so each cibuildwheel environment
       # must already have Eigen 3.4.0 on disk (Linux builds run inside manylinux).
+      # Module is explicitly GIL-requiring (no py::mod_gil_not_used()), so skip cp314t/cp315t.
       - name: Build wheels
-        uses: pypa/cibuildwheel@v2.23.3
+        uses: pypa/cibuildwheel@v4.3.5
         env:
-          CIBW_BUILD: "cp39-* cp310-* cp311-* cp312-* cp313-*"
-          CIBW_SKIP: "pp* *-win32 *-manylinux_i686 *-musllinux_*"
+          CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-* cp315-*"
+          CIBW_SKIP: "pp* cp314t-* cp315t-* *-win32 *-manylinux_i686 *-musllinux_*"
           CIBW_ARCHS: auto
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
           CIBW_BUILD_VERBOSITY: 1
-          CIBW_BEFORE_ALL_LINUX: git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git /tmp/eigen
+          CIBW_BEFORE_ALL_LINUX: rm -rf /tmp/eigen && git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git /tmp/eigen
           CIBW_ENVIRONMENT_LINUX: CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=/tmp/eigen"
-          CIBW_BEFORE_ALL_MACOS: git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git /tmp/eigen
+          CIBW_BEFORE_ALL_MACOS: rm -rf /tmp/eigen && git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git /tmp/eigen
           CIBW_ENVIRONMENT_MACOS: CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=/tmp/eigen"
-          CIBW_BEFORE_ALL_WINDOWS: git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git C:/eigen-src
+          CIBW_BEFORE_ALL_WINDOWS: python -c "import shutil; shutil.rmtree('C:/eigen-src', ignore_errors=True)" && git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git C:/eigen-src
           CIBW_ENVIRONMENT_WINDOWS: CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=C:/eigen-src"
           CIBW_TEST_REQUIRES: "pytest>=7"
           CIBW_TEST_COMMAND: 'python -c "import hsk; assert hsk.BACKEND == ''native'', hsk.BACKEND" && pytest -v {project}/tests/test_core_priorities.py'
@@ -49,124 +67,145 @@ jobs:
           if-no-files-found: error
 
   duckdb-extension:
-    name: DuckDB extension (${{ matrix.os }})
+    name: DuckDB 2.0.1 C API v1 extension (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-2022, macos-15]
+        include:
+          - os: ubuntu-latest
+            label: Linux
+          - os: ubuntu-24.04-arm
+            label: Linux-arm64
+          - os: windows-latest
+            label: Windows
+          - os: macos-latest
+            label: macOS
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          repository: duckdb/duckdb
-          ref: v1.1.2
-          path: duckdb-src
+          python-version: "3.12"
 
-      - name: Install Ubuntu build tools
-        if: runner.os == 'Linux'
+      - name: Set Eigen path
+        id: eigen
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ git
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            echo "dir=C:/eigen-src" >> "${GITHUB_OUTPUT}"
+          else
+            echo "dir=/tmp/eigen" >> "${GITHUB_OUTPUT}"
+          fi
 
-      - name: Print toolchain (Ubuntu)
-        if: runner.os == 'Linux'
+      - name: Clone Eigen 3.4.0
+        shell: bash
         run: |
-          cat /etc/os-release | head -3
-          g++ --version | head -1
-          g++ -dumpfullversion -dumpversion
-          ldd --version | head -1
+          rm -rf "${{ steps.eigen.outputs.dir }}"
+          git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git "${{ steps.eigen.outputs.dir }}"
 
-      - name: Configure (Ubuntu)
-        if: runner.os == 'Linux'
+      - name: Build standalone DuckDB C API v1 extension
+        shell: bash
         run: |
-          cmake -S . -B build -G Ninja \
+          cmake -S . -B build-ext \
             -DCMAKE_BUILD_TYPE=Release \
-            -DHSK_DUCKDB_SOURCE_DIR="${{ github.workspace }}/duckdb-src"
-
-      - name: Configure (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          cmake -S . -B build `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DHSK_DUCKDB_SOURCE_DIR="${{ github.workspace }}/duckdb-src"
-
-      - name: Configure (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          command -v ninja >/dev/null || brew install ninja
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DHSK_DUCKDB_SOURCE_DIR="${{ github.workspace }}/duckdb-src"
-
-      # DuckDB v1.1.2's third_party/fsst/libfsst.hpp uses uint8_t..uint64_t without including
-      # <cstdint>; newer libstdc++ no longer provides it transitively. Official Linux DuckDB v1.1.2
-      # binaries also use _GLIBCXX_USE_CXX11_ABI=0 (linux_amd64_gcc4), whereas ubuntu-latest
-      # defaults to ABI=1 (linux_amd64). The inner DuckDB configure seeds CMAKE_CXX_FLAGS from CXXFLAGS.
-      - name: Build duckdb_hsk
-        env:
-          CXXFLAGS: ${{ runner.os == 'Linux' && '-include cstdint -D_GLIBCXX_USE_CXX11_ABI=0' || '' }}
-          CMAKE_BUILD_PARALLEL_LEVEL: ${{ runner.os == 'macOS' && '3' || '4' }}
-        run: cmake --build build --config Release --target duckdb_hsk
+            -DHSK_FETCH_EIGEN=OFF \
+            -DHSK_BUILD_DUCKDB_EXTENSION=ON \
+            -DHSK_BUILD_PYTHON=OFF \
+            -DHSK_BUILD_TESTS=OFF \
+            -DHSK_EIGEN_INCLUDE_DIR="${{ steps.eigen.outputs.dir }}"
+          cmake --build build-ext --config Release --target duckdb_hsk --parallel 4
 
       - name: Stage extension binary
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist-ext
-          found="$(find build -name 'hsk.duckdb_extension' | head -n 1)"
-          if [ -z "${found}" ]; then
-            echo "hsk.duckdb_extension not found under build/" >&2
-            find build -type f | head -n 200
-            exit 1
-          fi
-          cp "${found}" "dist-ext/hsk-${{ runner.os }}.duckdb_extension"
-          ls -la dist-ext
+          test -f build-ext/hsk.duckdb_extension
+          cp build-ext/hsk.duckdb_extension "dist-ext/hsk-${{ matrix.label }}.duckdb_extension"
+          ls -lh dist-ext
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Smoke-test extension
+      - name: Smoke-test extension against duckdb==2.0.1
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --quiet --only-binary=duckdb "duckdb==1.1.2"
+          python -m pip install --quiet --only-binary=duckdb "duckdb==2.0.1"
           python - <<'PY'
           import pathlib
           import shutil
           import tempfile
           import duckdb
 
-          src = pathlib.Path("dist-ext/hsk-${{ runner.os }}.duckdb_extension")
+          src = pathlib.Path("dist-ext/hsk-${{ matrix.label }}.duckdb_extension")
           tmp = pathlib.Path(tempfile.mkdtemp())
           try:
               dst = tmp / "hsk.duckdb_extension"
               shutil.copy2(src, dst)
               con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-              print("PRAGMA platform:", con.execute("PRAGMA platform").fetchall())
+              print("DuckDB version:", duckdb.__version__, "| PRAGMA platform:", con.execute("PRAGMA platform").fetchall())
               con.execute(f"LOAD '{dst.as_posix()}'")
+
               con.execute("""
                   CREATE TABLE e AS
-                  SELECT (i % 1000)::BIGINT r, ((i * 7) % 500)::BIGINT c, (i % 13)::DOUBLE v
+                  SELECT
+                      (i % 1000)::BIGINT AS r,
+                      ((i * 7) % 500)::BIGINT AS c,
+                      (i % 13)::DOUBLE AS v,
+                      (i % 4)::INTEGER AS part
                   FROM range(100000) t(i);
               """)
-              ok = con.execute(
-                  "SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) IS NOT NULL FROM e;"
-              ).fetchone()
-              assert ok == (True,), f"Unexpected agg result: {ok}"
+
+              # 7-arg default hsk_sketch_agg
+              blob7 = con.execute(
+                  "SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) FROM e;"
+              ).fetchone()[0]
+              assert isinstance(blob7, bytes) and len(blob7) > 88
+
+              # 10-arg custom hsk_sketch_agg
+              blob10 = con.execute(
+                  "SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT, 16, 4.0, 16.0) FROM e;"
+              ).fetchone()[0]
+              assert isinstance(blob10, bytes) and len(blob10) > len(blob7)
+
+              # Scalar hsk_sketch_merge & aggregate hsk_sketch_merge_agg
+              merged_agg = con.execute("""
+                  WITH shards AS (
+                      SELECT part, hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) AS sk
+                      FROM e GROUP BY part
+                  )
+                  SELECT hsk_sketch_merge_agg(sk) FROM shards;
+              """).fetchone()[0]
+              merged_scalar = con.execute("""
+                  WITH a AS (SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) AS sk FROM e WHERE part < 2),
+                       b AS (SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) AS sk FROM e WHERE part >= 2)
+                  SELECT hsk_sketch_merge(a.sk, b.sk) FROM a, b;
+              """).fetchone()[0]
+              assert isinstance(merged_agg, bytes) and len(merged_agg) == len(blob7)
+              assert isinstance(merged_scalar, bytes) and len(merged_scalar) == len(blob7)
+
+              # Primary non-constant SQL path: UNNEST(hsk_sketch_svd_list(s.sk, 5), recursive := true) + k=999 clamp
               rows_5 = con.execute("""
-                  WITH s AS (SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) sk FROM e)
-                  SELECT t.component_idx, t.singular_value FROM s, LATERAL hsk_sketch_svd(s.sk, 5) t;
+                  WITH s AS (SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) AS sk FROM e)
+                  SELECT UNNEST(hsk_sketch_svd_list(s.sk, 5), recursive := true) FROM s;
               """).fetchall()
               assert len(rows_5) == 5, f"Expected 5 rows for k=5, got {len(rows_5)}"
+
               rows_clamped = con.execute("""
-                  WITH s AS (SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) sk FROM e)
-                  SELECT t.component_idx, t.singular_value FROM s, LATERAL hsk_sketch_svd(s.sk, 999) t;
+                  WITH s AS (SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) AS sk FROM e)
+                  SELECT UNNEST(hsk_sketch_svd_list(s.sk, 999), recursive := true) FROM s;
               """).fetchall()
               assert len(rows_clamped) == 5, f"Expected 5 rows for k=999 (clamped), got {len(rows_clamped)}"
+
+              # Constant-blob table function path: hsk_sketch_svd(blob, k)
+              tbl_5 = con.execute("SELECT component_idx, singular_value FROM hsk_sketch_svd(?, 5);", [blob7]).fetchall()
+              assert len(tbl_5) == 5
+              tbl_clamped = con.execute("SELECT component_idx, singular_value FROM hsk_sketch_svd(?, 999);", [blob7]).fetchall()
+              assert len(tbl_clamped) == 5
+
+              for (_, sv_a, _, _), (_, sv_b) in zip(rows_5, tbl_5):
+                  assert abs(sv_a - sv_b) <= 1e-11 * max(1.0, abs(sv_a)), (sv_a, sv_b)
+
               con.close()
               print("Smoke test passed:", len(rows_5), "rows (k=5),", len(rows_clamped), "rows (k=999 clamped)")
           finally:
@@ -175,6 +214,271 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: duckdb-extension-${{ runner.os }}
+          name: duckdb-extension-${{ matrix.label }}
           path: dist-ext/*.duckdb_extension
           if-no-files-found: error
+
+  emit-os-hsk1:
+    name: Emit HSK1 blobs (${{ matrix.label }})
+    needs: [wheels, duckdb-extension]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Linux
+            shard_id: 0
+          - os: windows-latest
+            label: Windows
+            shard_id: 1
+          - os: macos-latest
+            label: macOS
+            shard_id: 2
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: duckdb-extension-${{ matrix.label }}
+          path: dist-ext
+
+      - name: Generate Python & DuckDB 2.0.1 HSK1 blobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install "numpy>=1.23" "scipy>=1.9" --only-binary=duckdb "duckdb==2.0.1"
+          python -m pip install --no-index --find-links wheelhouse hsk-sdk
+          python - <<'PY'
+          import pathlib
+          import shutil
+          import duckdb
+          import numpy as np
+          import hsk
+
+          assert hsk.BACKEND == "native", hsk.BACKEND
+          label = "${{ matrix.label }}"
+          shard_id = int("${{ matrix.shard_id }}")
+          out_dir = pathlib.Path("hsk1-blobs")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          ext_src = pathlib.Path(f"dist-ext/hsk-{label}.duckdb_extension")
+          ext_dir = pathlib.Path("ext-staging")
+          ext_dir.mkdir(parents=True, exist_ok=True)
+          ext_dst = ext_dir / "hsk.duckdb_extension"
+          shutil.copy2(ext_src, ext_dst)
+
+          # Deterministic planted-rank-4 + sparse stream shared identically across OSes
+          idx = np.arange(9000, dtype=np.int64)
+          rows_all = (idx * 17 + 3) % 240
+          cols_all = (idx * 31 + 5) % 160
+          vals_all = np.sin(idx * 0.125) * 4.0 + ((idx % 7) - 3) * 0.25
+
+          # 1) Full reference sketch (single-threaded SQL vs Python -> must be byte-for-byte identical across all OSes)
+          py_ref = hsk.StreamingSketch(240, 160, rank=6, oversample=12, core_factor=4.0, c_factor=8.0, seed=0xBEEF42)
+          py_ref.update_coo(rows_all, cols_all, vals_all)
+          py_ref_bytes = py_ref.to_bytes()
+
+          # 2) OS-specific shard (partitioned by idx % 3 == shard_id)
+          mask = (idx % 3) == shard_id
+          py_shard = hsk.StreamingSketch(240, 160, rank=6, oversample=12, core_factor=4.0, c_factor=8.0, seed=0xBEEF42)
+          py_shard.update_coo(rows_all[mask], cols_all[mask], vals_all[mask])
+          py_shard_bytes = py_shard.to_bytes()
+
+          con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+          con.execute(f"LOAD '{ext_dst.resolve().as_posix()}'")
+          con.execute("SET threads = 1;")
+          con.execute("CREATE TABLE stream_all (r BIGINT, c BIGINT, v DOUBLE, sid BIGINT);")
+          con.executemany(
+              "INSERT INTO stream_all VALUES (?, ?, ?, ?);",
+              list(zip(rows_all.tolist(), cols_all.tolist(), vals_all.tolist(), (idx % 3).tolist())),
+          )
+          sql_ref_bytes = con.execute(
+              "SELECT hsk_sketch_agg(r, c, v, 240, 160, 6, 12513090::UBIGINT, 12, 4.0, 8.0) FROM stream_all;"
+          ).fetchone()[0]
+          sql_shard_bytes = con.execute(
+              f"SELECT hsk_sketch_agg(r, c, v, 240, 160, 6, 12513090::UBIGINT, 12, 4.0, 8.0) FROM stream_all WHERE sid = {shard_id};"
+          ).fetchone()[0]
+          con.close()
+
+          def assert_hsk1_equiv(a: bytes, b: bytes, tag: str) -> None:
+              assert a[:4] == b"HSK1" and b[:4] == b"HSK1", f"{tag}: invalid HSK1 magic"
+              assert len(a) == len(b), f"{tag}: HSK1 byte length mismatch ({len(a)} vs {len(b)})"
+              ua, sa, va = hsk.StreamingSketch.from_bytes(a).finalize(6)
+              ub, sb, vb = hsk.StreamingSketch.from_bytes(b).finalize(6)
+              np.testing.assert_allclose(sa, sb, rtol=1e-12, atol=1e-12)
+              np.testing.assert_allclose((ua * sa) @ va.T, (ub * sb) @ vb.T, rtol=1e-11, atol=1e-11)
+
+          assert_hsk1_equiv(py_ref_bytes, sql_ref_bytes, f"{label} ref")
+          assert_hsk1_equiv(py_shard_bytes, sql_shard_bytes, f"{label} shard")
+
+          (out_dir / f"ref-py-{label}.hsk1").write_bytes(py_ref_bytes)
+          (out_dir / f"ref-sql-{label}.hsk1").write_bytes(sql_ref_bytes)
+          (out_dir / f"shard-py-{label}.hsk1").write_bytes(py_shard_bytes)
+          (out_dir / f"shard-sql-{label}.hsk1").write_bytes(sql_shard_bytes)
+          print(f"{label}: emitted verified Python & DuckDB HSK1 blobs ({len(py_ref_bytes)} bytes each)")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hsk1-blobs-${{ matrix.label }}
+          path: hsk1-blobs/*.hsk1
+          if-no-files-found: error
+
+  cross-os-hsk1-roundtrip:
+    name: Cross-OS HSK1 round-trip (${{ matrix.label }})
+    needs: [wheels, duckdb-extension, emit-os-hsk1]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Linux
+          - os: windows-latest
+            label: Windows
+          - os: macos-latest
+            label: macOS
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: duckdb-extension-${{ matrix.label }}
+          path: dist-ext
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hsk1-blobs-*
+          path: blobs
+          merge-multiple: true
+
+      - name: Verify Linux <-> Windows <-> macOS & Python <-> DuckDB HSK1 parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install "numpy>=1.23" "scipy>=1.9" --only-binary=duckdb "duckdb==2.0.1"
+          python -m pip install --no-index --find-links wheelhouse hsk-sdk
+          python - <<'PY'
+          import pathlib
+          import shutil
+          import tempfile
+          import duckdb
+          import numpy as np
+          import hsk
+
+          assert hsk.BACKEND == "native"
+          label = "${{ matrix.label }}"
+          blobs_dir = pathlib.Path("blobs")
+          os_labels = ["Linux", "Windows", "macOS"]
+
+          # 1) Cross-OS HSK1 header, length & machine-precision parity across Linux, Windows, macOS & Python, DuckDB
+          ref_blobs = {}
+          for osl in os_labels:
+              ref_blobs[(osl, "py")] = (blobs_dir / f"ref-py-{osl}.hsk1").read_bytes()
+              ref_blobs[(osl, "sql")] = (blobs_dir / f"ref-sql-{osl}.hsk1").read_bytes()
+          canonical = ref_blobs[("Linux", "py")]
+          u_can, s_can, v_can = hsk.StreamingSketch.from_bytes(canonical).finalize(6)
+          for key, data in ref_blobs.items():
+              assert data[:4] == b"HSK1" and len(data) == len(canonical), f"Cross-OS HSK1 layout mismatch for {key} on {label}!"
+              u_k, s_k, v_k = hsk.StreamingSketch.from_bytes(data).finalize(6)
+              np.testing.assert_allclose(s_k, s_can, rtol=1e-12, atol=1e-12)
+              np.testing.assert_allclose((u_k * s_k) @ v_k.T, (u_can * s_can) @ v_can.T, rtol=1e-11, atol=1e-11)
+
+          # 2) Cross-OS shard merge: Linux Python shard + Windows SQL shard + macOS Python shard
+          shard_linux = (blobs_dir / "shard-py-Linux.hsk1").read_bytes()
+          shard_windows = (blobs_dir / "shard-sql-Windows.hsk1").read_bytes()
+          shard_macos = (blobs_dir / "shard-py-macOS.hsk1").read_bytes()
+
+          sk_py = hsk.StreamingSketch.from_bytes(shard_linux)
+          sk_py.merge_bytes(shard_windows)
+          sk_py.merge_bytes(shard_macos)
+          sk_ref = hsk.StreamingSketch.from_bytes(canonical)
+
+          u_ref, s_ref, v_ref = sk_ref.finalize(6)
+          u_py, s_py, v_py = sk_py.finalize(6)
+          np.testing.assert_allclose(s_py, s_ref, rtol=1e-12, atol=1e-12)
+          np.testing.assert_allclose((u_py * s_py) @ v_py.T, (u_ref * s_ref) @ v_ref.T, rtol=1e-11, atol=1e-11)
+
+          # 3) DuckDB 2.0.1 cross-OS merge (scalar hsk_sketch_merge & aggregate hsk_sketch_merge_agg) + SVD parity
+          tmp = pathlib.Path(tempfile.mkdtemp())
+          try:
+              ext_dst = tmp / "hsk.duckdb_extension"
+              shutil.copy2(f"dist-ext/hsk-{label}.duckdb_extension", ext_dst)
+              con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+              con.execute(f"LOAD '{ext_dst.as_posix()}'")
+              con.execute("CREATE TABLE cross_shards (os VARCHAR, sk BLOB);")
+              con.executemany(
+                  "INSERT INTO cross_shards VALUES (?, ?);",
+                  [("Linux", shard_linux), ("Windows", shard_windows), ("macOS", shard_macos)],
+              )
+
+              sql_merged_agg = con.execute("SELECT hsk_sketch_merge_agg(sk) FROM cross_shards;").fetchone()[0]
+              sql_merged_scalar = con.execute(
+                  "SELECT hsk_sketch_merge(hsk_sketch_merge(?, ?), ?);",
+                  [shard_linux, shard_windows, shard_macos],
+              ).fetchone()[0]
+
+              _, s_sql_agg, _ = hsk.StreamingSketch.from_bytes(sql_merged_agg).finalize(6)
+              _, s_sql_scalar, _ = hsk.StreamingSketch.from_bytes(sql_merged_scalar).finalize(6)
+              np.testing.assert_allclose(s_sql_agg, s_ref, rtol=1e-12, atol=1e-12)
+              np.testing.assert_allclose(s_sql_scalar, s_ref, rtol=1e-12, atol=1e-12)
+
+              svd_list_rows = con.execute("""
+                  WITH m AS (SELECT hsk_sketch_merge_agg(sk) AS sk FROM cross_shards)
+                  SELECT UNNEST(hsk_sketch_svd_list(m.sk, 6), recursive := true) FROM m;
+              """).fetchall()
+              assert len(svd_list_rows) == 6
+              s_svd_list = np.array([r[1] for r in svd_list_rows], dtype=np.float64)
+              u_svd_list = np.column_stack([np.asarray(r[2], dtype=np.float64) for r in svd_list_rows])
+              v_svd_list = np.column_stack([np.asarray(r[3], dtype=np.float64) for r in svd_list_rows])
+              np.testing.assert_allclose(s_svd_list, s_ref, rtol=1e-12, atol=1e-12)
+              np.testing.assert_allclose(
+                  (u_svd_list * s_svd_list) @ v_svd_list.T,
+                  (u_ref * s_ref) @ v_ref.T,
+                  rtol=1e-11,
+                  atol=1e-11,
+              )
+              con.close()
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)
+
+          print(f"Cross-OS HSK1 round-trip passed on {label}!")
+          PY
+
+  publish-pypi:
+    name: Publish wheels to PyPI
+    needs: [wheels, duckdb-extension, cross-os-hsk1-roundtrip]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+
+      - name: List wheels to publish
+        run: ls -lh dist/*.whl
+
+      - name: Publish distribution to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1

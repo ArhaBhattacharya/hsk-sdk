@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+title: "hsk-sdk: Streaming Randomized Matrix Sketching, Block Krylov SVD, and Implicit Kernel Nyström"
+message: "If you use hsk-sdk in academic work, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: "Bhattacharya"
+    given-names: "Arha"
+    affiliation: "Indian Statistical Institute, Kolkata"
+    email: "bhattacharya.arha@gmail.com"
+repository-code: "https://github.com/ArhaBhattacharya/hsk-sdk"
+url: "https://github.com/ArhaBhattacharya/hsk-sdk"
+license: Apache-2.0
+version: "0.2.0"
+date-released: "2026-12-06"
+abstract: >-
+  Native C++17/Eigen/CUDA Python package and DuckDB 2.0 LTS Stable C API v1
+  extension for single-pass, mergeable, turnstile low-rank matrix sketching
+  (HSK1), certified multi-pass Block Krylov SVD with TSQR, tiled implicit
+  kernel Nyström preconditioned conjugate gradient solvers, and scikit-learn,
+  PyTorch (PiSSA/EoRA), and Apache Arrow adapters.
+keywords:
+  - randomized-numerical-linear-algebra
+  - matrix-sketching
+  - streaming-svd
+  - block-krylov
+  - nystrom-approximation
+  - cuda
+  - quantization-repair
+  - duckdb
