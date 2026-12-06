@@ -13,24 +13,28 @@ $$Y^\top = (A \Omega)^\top \in \mathbb{R}^{l \times m}, \qquad W = \Psi A \in \m
 where:
 
 * $l = \min(\text{rank} + \text{oversample}, m, n)$ is the range sketch dimension.
-* $s = \min(m, \max(l, \lceil \text{core\_factor} \cdot l \rceil))$ is the core sketch dimension.
+* $s = \min(m, \max(l, \lceil \gamma_{\mathrm{core}} \cdot l \rceil))$ is the core sketch dimension ($\gamma_{\mathrm{core}} =$ `core_factor`).
 * $\Omega \in \mathbb{R}^{n \times l}$ and $\Psi^\top \in \mathbb{R}^{m \times s}$ are independent **Hybrid CountSketch + Subsampled Randomized Hadamard Transform (SRHT)** test matrices.
 
 ### Hybrid Test Matrix Structure
 
-Let $c = 2^{\lceil \log_2(\text{c\_factor} \cdot l) \rceil}$. If $c < n$, $\Omega$ is defined implicitly as:
+Let $c = 2^{\lceil \log_2(\gamma_c \cdot l) \rceil}$ (where $\gamma_c =$ `c_factor`). If $c \lt n$, $\Omega$ is defined implicitly as:
 
-$$\Omega(j, t) = \frac{\sigma(j) \, d_{b(j)}}{\sqrt{l}} (-1)^{\operatorname{popcount}(b(j) \,\&\, r_t)}$$
+$$
+\Omega(j, t) = \frac{\sigma(j) \, d_{b(j)}}{\sqrt{l}} (-1)^{\mathrm{popcount}(b(j) \,\&\, r_t)}
+$$
 
-where $b(j) \in \{0, \dots, c-1\}$ is a Lemire fastrange hash bucket, $\sigma(j) \in \{-1, +1\}$ is a random sign, $d \in \{-1, +1\}^c$ is a Rademacher diagonal, and $\{r_t\}_{t=0}^{l-1}$ are $l$ distinct Walsh–Hadamard rows. If $c \ge n$, CountSketch is bypassed ($b(j) = j, \sigma(j) = 1$) and $N = 2^{\lceil \log_2 n \rceil}$.
+where $b(j) \in \lbrace 0, \dots, c-1 \rbrace$ is a Lemire fastrange hash bucket, $\sigma(j) \in \lbrace -1, +1 \rbrace$ is a random sign, $d \in \lbrace -1, +1 \rbrace^c$ is a Rademacher diagonal, and $\lbrace r_t \rbrace_{t=0}^{l-1}$ are $l$ distinct Walsh–Hadamard rows. If $c \ge n$, CountSketch is bypassed ($b(j) = j, \sigma(j) = 1$) and $N = 2^{\lceil \log_2 n \rceil}$.
 
 * **Turnstile Linearity:** Subtracting an entry (`scale=-1.0`) is exact up to IEEE-754 rounding.
 * **Associative Merging:** Sketches sharing `(m, n, rank, oversample, core_factor, c_factor, seed)` merge via $(Y_A^\top + Y_B^\top, W_A + W_B)$.
-* **Finalization:** Given $(Y^\top, W)$, `finalize(k)` computes an orthonormal basis $Q = \operatorname{orth}(Y) \in \mathbb{R}^{m \times l}$, solves the overdetermined core least-squares problem via truncated SVD of $\Psi Q$ (cutoff $\text{rcond} \cdot \sigma_{\max}(\Psi Q)$):
+* **Finalization:** Given $(Y^\top, W)$, `finalize(k)` computes an orthonormal basis $Q = \mathrm{orth}(Y) \in \mathbb{R}^{m \times l}$, solves the overdetermined core least-squares problem via truncated SVD of $\Psi Q$ (cutoff $\text{rcond} \cdot \sigma_{\max}(\Psi Q)$):
 
-$$X = \arg\min_{X \in \mathbb{R}^{l \times n}} \|(\Psi Q) X - W\|_F$$
+$$
+X = \arg\min_{X \in \mathbb{R}^{l \times n}} \Vert (\Psi Q) X - W \Vert_F
+$$
 
-and lifts the thin SVD of $X^\top$ to $A \approx Q X \approx U_k \operatorname{diag}(S_k) V_k^\top$.
+and lifts the thin SVD of $X^\top$ to $A \approx Q X \approx U_k \mathrm{diag}(S_k) V_k^\top$.
 
 ### Binary Wire Format (`HSK1`)
 
@@ -42,14 +46,18 @@ Native CPU, CUDA, and DuckDB backends share an 88-byte little-endian header (`ma
 
 For matrices with slow singular-value decay, standard subspace iteration discards intermediate iterates. `rsvd_certified(..., method="krylov")` builds the Krylov subspace:
 
-$$\mathcal{K}_q(A^\top A, \Omega) = \operatorname{span}\!\left\{Q_1, (A^\top A) Q_1, \dots, (A^\top A)^{q-1} Q_1\right\}$$
+$$
+\mathcal{K}_q(A^\top A, \Omega) = \mathrm{span}\!\left\lbrace Q_1, (A^\top A) Q_1, \dots, (A^\top A)^{q-1} Q_1 \right\rbrace
+$$
 
 * **Fused Single-Pass $A^\top (A Q)$:** Dense and CSR matrices are tiled so each row block $A_i$ computes $Y_i = A_i Q$ and accumulates $Z \mathrel{+}= A_i^\top Y_i$ while $A_i$ resides in L2 cache or GPU VRAM, halving memory traffic per step.
-* **Rank-Drop Guard:** To prevent zero or linearly dependent columns from leaking non-orthogonal basis vectors through Householder QR, `hsk` replaces columns with pre-QR norm $\le 10^{-13}\|A\|_F^2$ or post-QR diagonal $|R_{jj}| \le 10^{-13}\|A\|_F^2$ using fresh `SplitMix64` Gaussian vectors orthogonalized against previous blocks.
-* **Streaming TSQR Finalization:** Rather than forming $W = A K \in \mathbb{R}^{m \times K_s}$ or squaring the condition number via $K^\top A^\top A K$, `hsk` streams row tiles $W_i = A_i K$ into a tall-skinny QR reduction yielding $R_{\text{acc}} \in \mathbb{R}^{K_s \times K_s}$, then computes $\operatorname{SVD}(R_{\text{acc}})$.
+* **Rank-Drop Guard:** To prevent zero or linearly dependent columns from leaking non-orthogonal basis vectors through Householder QR, `hsk` replaces columns with pre-QR norm $\le 10^{-13}\Vert A \Vert_F^2$ or post-QR diagonal $|R_{jj}| \le 10^{-13}\Vert A \Vert_F^2$ using fresh `SplitMix64` Gaussian vectors orthogonalized against previous blocks.
+* **Streaming TSQR Finalization:** Rather than forming $W = A K \in \mathbb{R}^{m \times K_s}$ or squaring the condition number via $K^\top A^\top A K$, `hsk` streams row tiles $W_i = A_i K$ into a tall-skinny QR reduction yielding $R_{\mathrm{acc}} \in \mathbb{R}^{K_s \times K_s}$, then computes $\mathrm{SVD}(R_{\mathrm{acc}})$.
 * **A Posteriori Certificate:** With probability $\ge 1 - 10^{-r}$ (default $r=10$), the HMT spectral error bound holds:
 
-$$\|(I - Q Q^\top) A\|_2 \le 10 \sqrt{\frac{2}{\pi}} \max_{i=1,\dots,r} \|(I - Q Q^\top) A g_i\|_2, \quad g_i \sim \mathcal{N}(0, I_n)$$
+$$
+\Vert (I - Q Q^\top) A \Vert_2 \le 10 \sqrt{\frac{2}{\pi}} \max_{i=1,\dots,r} \Vert (I - Q Q^\top) A g_i \Vert_2, \quad g_i \sim \mathcal{N}(0, I_n)
+$$
 
 ---
 
@@ -59,9 +67,9 @@ For a symmetric positive semi-definite (PSD) kernel matrix $K \in \mathbb{R}^{n 
 
 ### Stabilized Randomized Nyström (Frangella–Tropp–Udell 2023)
 
-1. Draw $\Omega = \operatorname{orth}(G) \in \mathbb{R}^{n \times l}$ via `SplitMix64` Box–Muller Gaussians.
+1. Draw $\Omega = \mathrm{orth}(G) \in \mathbb{R}^{n \times l}$ via `SplitMix64` Box–Muller Gaussians.
 2. Compute $Y = K \Omega$ (with optional `power_iters`).
-3. Shift $Y_\nu = Y + \nu \Omega$ where $\nu = \max(10^{-14}, \text{shift\_eps} \cdot \|Y\|_F)$, and form $B = \Omega^\top Y_\nu$.
+3. Shift $Y_\nu = Y + \nu \Omega$ where $\nu = \max(10^{-14}, \epsilon_{\mathrm{shift}} \cdot \Vert Y \Vert_F)$ ($\epsilon_{\mathrm{shift}} =$ `shift_eps`), and form $B = \Omega^\top Y_\nu$.
 4. Factor $B = R^\top R$ via Cholesky (applying consistent adaptive diagonal jitter to both $B$ and $Y_\nu$ if needed).
 5. Solve $C = Y_\nu R^{-1}$ and compute thin SVD $C = U \Sigma V^\top$; set $\Lambda_i = \max(0, \Sigma_i^2 - \nu_{\text{total}})$.
 
@@ -79,7 +87,9 @@ which clusters all eigenvalues above $\lambda_k$ to $\approx 1$, reducing CG ite
 
 Given a full-precision weight $W_{\text{fp}} \in \mathbb{R}^{m \times n}$, a quantized weight $W_q$, and a SparseStack activation sketch $Y \in \mathbb{R}^{s \times n}$ approximating the calibration Hessian $\tilde{H} = Y^\top Y \approx X^\top X$, `eora_quant_repair` minimizes the damped activation-weighted error:
 
-$$\min_{\operatorname{rank}(BA) \le r} \|(\Delta W - B A) \tilde{H}_\delta^{1/2}\|_F^2, \qquad \tilde{H}_\delta = Y^\top Y + \delta I_n, \quad \delta = \gamma \frac{\operatorname{tr}(\tilde{H})}{n}$$
+$$
+\min_{\mathrm{rank}(BA) \le r} \Vert (\Delta W - B A) \tilde{H}_\delta^{1/2} \Vert_F^2, \qquad \tilde{H}_\delta = Y^\top Y + \delta I_n, \quad \delta = \gamma \frac{\mathrm{tr}(\tilde{H})}{n}
+$$
 
 Using a thin QR+SVD of $Y$ ($s \ll n$), $\tilde{H}_\delta^{\pm 1/2}$ is applied in $O(m n s)$ without ever forming the $n \times n$ Hessian.
 

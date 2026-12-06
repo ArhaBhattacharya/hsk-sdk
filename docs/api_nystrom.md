@@ -28,7 +28,7 @@ hsk.implicit_nystrom_fit(
 ) -> NystromFactors
 ```
 
-Computes stabilized randomized Nyström factors $K(X, X) \approx U \operatorname{diag}(\Lambda) U^\top$ without materializing $K$.
+Computes stabilized randomized Nyström factors $K(X, X) \approx U \mathrm{diag}(\Lambda) U^\top$ without materializing $K$.
 
 ### Parameters
 
@@ -38,7 +38,7 @@ Computes stabilized randomized Nyström factors $K(X, X) \approx U \operatorname
 * **rank** : *int, default=64* — Target approximation rank ($\ge 1$).
 * **oversample** : *int, default=16* — Sketch oversampling ($\ge 0$).
 * **power_iters** : *int, default=0* — Subspace power iterations for slow-decaying kernel spectra.
-* **shift_eps** : *float, default=1e-12* — Relative shift $\nu_{\text{base}} = \max(10^{-14}, \text{shift\_eps} \cdot \Vert{}Y\Vert{}_F)$.
+* **shift_eps** : *float, default=1e-12* — Relative shift $\nu_{\mathrm{base}} = \max(10^{-14}, \epsilon_{\mathrm{shift}} \cdot \Vert Y \Vert_F)$ where $\epsilon_{\mathrm{shift}} =$ `shift_eps`.
 * **seed** : *int, default=42* — 64-bit `SplitMix64` seed.
 * **k_tile** : *int, default=1024* — Tile edge size for implicit kernel blocks.
 * **device** : *{"cpu", "cuda"}, default="cpu"* — Compute device.

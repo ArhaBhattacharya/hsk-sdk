@@ -76,7 +76,7 @@ Strictly backward-compatible patch; zero wire-format changes (88-byte `HSK1` sta
 ## Next: v0.3.0 (`HSK2`, General Operators & Geometry-Aware Primitives)
 
 ### 11. Opt-in `HSK2` Pure SparseStack (CPU $\leftrightarrow$ CUDA $\leftrightarrow$ DuckDB)
-- Ship coupled two-sided Pure SparseStack ($\zeta \in \{4, 6\}$, balanced blocks preserving $\mathbb{E}[S^\top S] = I$, bit-identical `SplitMix64` word-slicing) to eliminate rank collapse on extreme-coherence / hub-heavy streams and remove SRHT/FWHT overhead.
+- Ship coupled two-sided Pure SparseStack ($\zeta \in \lbrace 4, 6 \rbrace$, balanced blocks preserving $\mathbb{E}[S^\top S] = I$, bit-identical `SplitMix64` word-slicing) to eliminate rank collapse on extreme-coherence / hub-heavy streams and remove SRHT/FWHT overhead.
 - Introduce a 96-byte little-endian `HSK2` binary header while keeping 88-byte `HSK1` 100% backward-compatible, and upgrade `HSKTruncatedSVD` row-folding to multi-hash ($\zeta \ge 4$).
 
 ### 12. General matrix-free NLA primitives

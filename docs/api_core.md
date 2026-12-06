@@ -29,9 +29,9 @@ Single-pass, turnstile (insert/delete), mergeable low-rank matrix sketch.
 * **m, n** : *int* — Matrix dimensions ($1 \le m, n \le 2^{31}-1$).
 * **rank** : *int* — Target rank ($\ge 1$).
 * **oversample** : *int, default=10* — Range oversampling parameter; $l = \min(\text{rank} + \text{oversample}, m, n)$.
-* **core_factor** : *float, default=4.0* — Core oversampling multiplier in $[1.0, 16.0]$; $s = \min(m, \max(l, \lceil \text{core\_factor} \cdot l \rceil))$.
+* **core_factor** : *float, default=4.0* — Core oversampling multiplier in $[1.0, 16.0]$; $s = \min(m, \max(l, \lceil \gamma_{\mathrm{core}} \cdot l \rceil))$ where $\gamma_{\mathrm{core}} =$ `core_factor`.
 * **c_factor** : *float, default=8.0* — CountSketch bucket width factor in $[2.0, 64.0]$. Raise on coherent/hub-dominated matrices.
-* **seed** : *int, default=0xC0FFEE* — 64-bit unsigned RNG seed ($0 \le \text{seed} < 2^{64}$).
+* **seed** : *int, default=0xC0FFEE* — 64-bit unsigned RNG seed ($0 \le \text{seed} \lt 2^{64}$).
 * **yt, w** : *ndarray or np.memmap, optional* — Pre-allocated writeable Fortran-ordered `float64` arrays of shape `(l, m)` and `(s, n)` for zero-copy external/disk-backed state (`device="cpu"` only). Must pass both or neither.
 * **device** : *{"cpu", "cuda"}, default="cpu"* — Execution device. `"cuda"` requires `hsk_cuda` and raises `RuntimeError` if unavailable.
 
@@ -122,7 +122,7 @@ Certified multi-pass randomized SVD via Block Krylov (or subspace iteration) wit
 * **res** : *CertifiedSVDResult(U, S, V, certified_err)*
   * **U** : *ndarray of shape (m, k) or None* — Left singular vectors (or `None` if `compute_u=False`).
   * **S** : *ndarray of shape (k,)* — Descending singular values.
-  * **V** : *ndarray of shape (n, k)* — Right singular vectors ($A \approx U \operatorname{diag}(S) V^\top$).
+  * **V** : *ndarray of shape (n, k)* — Right singular vectors ($A \approx U \mathrm{diag}(S) V^\top$).
   * **certified_err** : *float* — HMT probabilistic upper bound on $\Vert{}(I - U U^\top) A\Vert{}_2$ (or $\Vert{}A(I - V V^\top)\Vert{}_2$ when `compute_u=False`).
 
 ---
@@ -147,7 +147,7 @@ hsk.adaptive_rsvd(
 ) -> AdaptiveSVDResult
 ```
 
-Doubles rank starting from $k=8$ until the residual error $\le \text{rel\_tol} \cdot \Vert{}A\Vert{}_2$ or `max_rank` is reached.
+Doubles rank starting from $k=8$ until the residual error is $\le \tau_{\mathrm{rel}} \cdot \Vert A \Vert_2$ ($\tau_{\mathrm{rel}} =$ `rel_tol`) or `max_rank` is reached.
 
 * **rigorous=False** *(default)*: Stops using `residual_spectral_estimate` (tight power-iteration estimate).
 * **rigorous=True**: Stops using the conservative HMT upper bound `bound`.
@@ -178,8 +178,8 @@ class hsk.RollingFactorStream(
 
 Sliding-window streaming SVD over the last `window` COO ticks with automatic turnstile retraction (`-vals`) and spectral residual anomaly scoring.
 
-* **`push(rows, cols, vals) -> float`**: Scores the incoming batch against the *prior* window's top-`score_rank` column space as $\sqrt{\|(I - U U^\top) B\|_F^2 / \|B\|_F^2} \in [0, 1]$ (`NaN` if window or batch is empty), ingests the batch, and retracts expired ticks.
-* **`rebuild()`**: Recomputes the sketch from the retained window deque to clear accumulated floating-point drift (triggered automatically every `rebuild_every` expired ticks if $> 0$).
+* **`push(rows, cols, vals) -> float`**: Scores the incoming batch against the *prior* window's top-`score_rank` column space as $\sqrt{\Vert (I - U U^\top) B \Vert_F^2 / \Vert B \Vert_F^2} \in [0, 1]$ (`NaN` if window or batch is empty), ingests the batch, and retracts expired ticks.
+* **`rebuild()`**: Recomputes the sketch from the retained window deque to clear accumulated floating-point drift (triggered automatically every `rebuild_every` expired ticks if $\gt 0$).
 * **`factors(k=None)` / `singular_values(k=None)` / `anomaly_score(batch=None)`**: Access cached factors or score an external batch against a fresh subspace.
 
 ---
