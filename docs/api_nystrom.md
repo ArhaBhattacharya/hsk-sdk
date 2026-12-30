@@ -1,4 +1,4 @@
-# Implicit Kernel Nyström & PCG API Reference (`hsk.nystrom`)
+﻿# Implicit Kernel NystrÃ¶m & PCG API Reference (`hsk.nystrom`)
 
 All functions and result types below are defined in `hsk.nystrom` and **re-exported at top-level `hsk.*`**.
 
@@ -6,7 +6,7 @@ Supported kernels:
 
 * `"rbf"`: $K(x, y) = \exp(-\gamma \Vert{}x - y\Vert{}_2^2)$ ($\gamma \ge 0$)
 * `"linear"`: $K(x, y) = x^\top y$
-* `"cosine"`: $K(x, y) = \frac{x^\top y}{\Vert{}x\Vert{}_2 \Vert{}y\Vert{}_2}$ ($0$ when denominator $\le 10^{-30}$)
+* `"cosine"`: $K(x, y) = \frac{x^\top y}{\Vert{}x\Vert{}_2 \Vert{}y\Vert{}_2}$, with scale-invariant row normalization before the Gram product.
 
 ---
 
@@ -25,30 +25,31 @@ hsk.implicit_nystrom_fit(
     seed=42,
     k_tile=1024,
     device="cpu",
+    compute_dtype="float64",
 ) -> NystromFactors
 ```
 
-Computes stabilized randomized Nyström factors $K(X, X) \approx U \mathrm{diag}(\Lambda) U^\top$ without materializing $K$.
+Computes stabilized randomized NystrÃ¶m factors $K(X, X) \approx U \mathrm{diag}(\Lambda) U^\top$ without materializing $K$.
 
 ### Parameters
 
-* **X** : *array_like of shape (n, d)* — Feature matrix (cast to C-contiguous `float64`).
-* **kernel** : *{"rbf", "linear", "cosine"}, default="rbf"* — PSD kernel function.
-* **gamma** : *float, default=0.05* — RBF bandwidth parameter ($\ge 0$ for `"rbf"`).
-* **rank** : *int, default=64* — Target approximation rank ($\ge 1$).
-* **oversample** : *int, default=16* — Sketch oversampling ($\ge 0$).
-* **power_iters** : *int, default=0* — Subspace power iterations for slow-decaying kernel spectra.
-* **shift_eps** : *float, default=1e-12* — Relative shift $\nu_{\mathrm{base}} = \max(10^{-14}, \epsilon_{\mathrm{shift}} \cdot \Vert Y \Vert_F)$ where $\epsilon_{\mathrm{shift}}$ = `shift_eps`.
-* **seed** : *int, default=42* — 64-bit `SplitMix64` seed.
-* **k_tile** : *int, default=1024* — Tile edge size for implicit kernel blocks.
-* **device** : *{"cpu", "cuda"}, default="cpu"* — Compute device.
+* **X** : *array_like of shape (n, d)* â€” Feature matrix (cast to C-contiguous `float64`).
+* **kernel** : *{"rbf", "linear", "cosine"}, default="rbf"* â€” PSD kernel function.
+* **gamma** : *float, default=0.05* â€” RBF bandwidth parameter ($\ge 0$ for `"rbf"`).
+* **rank** : *int, default=64* â€” Target approximation rank ($\ge 1$).
+* **oversample** : *int, default=16* â€” Sketch oversampling ($\ge 0$).
+* **power_iters** : *int, default=0* â€” Subspace power iterations for slow-decaying kernel spectra.
+* **shift_eps** : *float, default=1e-12* â€” Relative shift $\nu_{\mathrm{base}} = \max(10^{-14}, \epsilon_{\mathrm{shift}} \cdot \Vert Y \Vert_F)$ where $\epsilon_{\mathrm{shift}}$ = `shift_eps`.
+* **seed** : *int, default=42* â€” 64-bit `SplitMix64` seed.
+* **k_tile** : *int, default=1024* â€” Tile edge size for implicit kernel blocks.
+* **device** : *{"cpu", "cuda"}, default="cpu"* â€” Compute device.
 
 ### Returns
 
 * **factors** : *NystromFactors(U, Lambda, shift_used)*
-  * **U** : *ndarray of shape (n, k)* — Orthonormal eigenvectors.
-  * **Lambda** : *ndarray of shape (k,)* — Non-negative descending eigenvalues.
-  * **shift_used** : *float* — Total shift ($\nu_{\text{base}} + \text{applied Cholesky jitter}$).
+  * **U** : *ndarray of shape (n, k)* â€” Orthonormal eigenvectors.
+  * **Lambda** : *ndarray of shape (k,)* â€” Non-negative descending eigenvalues.
+  * **shift_used** : *float* â€” Total shift ($\nu_{\text{base}} + \text{applied Cholesky jitter}$).
 
 ---
 
@@ -84,15 +85,19 @@ hsk.nystrom_pcg_solve_batched(
 ) -> BatchedPcgResult
 ```
 
-Solves $(K(X, X) + \lambda I) \alpha = b$ (single 1-D RHS) or $(K(X, X) + \lambda I) \text{Alpha} = B$ (2-D multi-RHS of shape `(n, num_rhs)`) using Nyström-preconditioned Conjugate Gradient.
+Solves $(K(X, X) + \lambda I) \alpha = b$ (single 1-D RHS) or $(K(X, X) + \lambda I) \text{Alpha} = B$ (2-D multi-RHS of shape `(n, num_rhs)`) using NystrÃ¶m-preconditioned Conjugate Gradient.
 
 ### Notes
 
 * **Per-Column Convergence Masking:** In `nystrom_pcg_solve_batched`, columns that reach $\Vert{}r_j\Vert{}_2 / \Vert{}b_j\Vert{}_2 \le \text{tol}$, are identically zero, or hit numerical breakdown are masked out so remaining columns continue safely.
 * **Scale Invariance:** On CPU, columns are normalized by $\Vert{}b_j\Vert{}_2$ before iteration and rescaled on exit to prevent $r^\top z$ underflow/overflow at extreme scales.
+* `factors=None` runs plain conjugate gradient. Custom `(U, Lambda)` factors require finite, non-negative eigenvalues and are order-invariant. At `lam=0`, a relative positivity floor is applied to active factors.
+* `lam`, `tol`, and `max_iters` accept zero. Empty feature-column dimensions are rejected where a non-empty feature matrix is required. Inputs requiring a native buffer must be contiguous.
 * **Returns:**
-  * `PcgResult(alpha, iters, rel_residual)`
-  * `BatchedPcgResult(alpha, iters, rel_residual, col_iters, col_rel_residual)`
+  * `PcgResult(alpha, iters, rel_residual, status)`
+  * `BatchedPcgResult(alpha, iters, rel_residual, col_iters, col_rel_residual, status, col_status)`
+
+`PcgStatus` values are `CONVERGED`, `MAX_ITERS`, `ZERO_RHS`, and `BREAKDOWN`. `PcgResult.status` reports the scalar solve status. The batched result includes an aggregate `status` and a per-column `col_status` tuple.
 
 ---
 
@@ -108,6 +113,7 @@ hsk.implicit_kernel_matmul(
     gamma=0.05,
     k_tile=1024,
     device="cpu",
+    compute_dtype="float64",
 ) -> np.ndarray
 
 hsk.implicit_kernel_predict(
@@ -119,8 +125,19 @@ hsk.implicit_kernel_predict(
     gamma=0.05,
     k_tile=1024,
     device="cpu",
+    compute_dtype="float64",
 ) -> np.ndarray
 ```
 
 * **`implicit_kernel_matmul`**: Computes $K(X_A, X_B) \Omega$. When `X_B=None`, uses the symmetric upper-triangular half-work path. Accepts 1-D or 2-D `Omega`.
 * **`implicit_kernel_predict`**: Computes $\hat{Y} = K(X_{\text{test}}, X_{\text{train}}) \alpha$ tile-by-tile. Enforces `alpha.shape[0] == X_train.shape[0]`.
+
+On CUDA, implicit products dispatch among factored Linear/Cosine products, a register-fused RBF path for FP32 when `d <= 128` and FP64 when `d <= 64` and `l <= 8`, and a two-GEMM fallback. CUDA supports opt-in `compute_dtype="float32"`; FP64 is the default. `return_device=True` returns an event-synchronized zero-copy DLPack result. The differentiable PyTorch CUDA/CPU RBF product is `hsk.ml.rbf_kernel_matmul`, and the native CUDA module provides the matching RBF vector-Jacobian product used by autograd.
+
+CUDA accepts dense features and native sparse CSR Block Krylov input without converting CSR to a dense array. Sparse index staging is range-checked and duplicate indices are canonicalized. Unsupported CUDA keyword arguments raise `ValueError`.
+
+## Empirical recipes and numerical caveats
+
+For high-dimensional kernel ridge regression, compute a compact representation with `hsk.ml.HSKPCA(64)` and pass its projected features to `nystrom_pcg_solve` when that feature-space approximation matches the application.
+
+**Woodbury warning.** Do not pass a raw low-rank NystrÃ¶m-Woodbury inverse result into exact `implicit_kernel_predict`. Components of the right-hand side orthogonal to the NystrÃ¶m subspace can be amplified by `1 / lam`. Prefer `nystrom_pcg_solve` or a NystrÃ¶m-feature prediction path.

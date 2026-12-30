@@ -4,13 +4,22 @@ Where `hsk-sdk` is heading, in priority order, along with what is deliberately n
 
 ## Principles
 
-- **Sketches stay compatible.** A change that would make existing saved `HSK1` sketches unreadable or unmergeable requires an explicit opt-in format version bump (`HSK2`), and is avoided otherwise.
+- **Sketches stay compatible.** The unified 96-byte `HSK2` format shipped in v0.3.0. Readers retain automatic read-only compatibility for 88-byte `HSK1` sketches.
 - **Exact merge and exact delete are kept.** Turnstile linearity (`merge` and `scale = -1.0` retraction) is a core invariant; any feature that weakens it is rejected.
 - **Core stays dependency-light.** Core `hsk-sdk` requires only `numpy>=1.23` and `scipy>=1.9`. Framework adapters (`scikit-learn`, `torch`, `pyarrow`, `jax`) ship under optional extras.
 - **Measure before claiming.** Performance claims are gated on precision-matched benchmarks against current code and real incumbents.
-- **Honest spectral routing.** Single-pass `StreamingSketch` (`HSK1`) is inflated on noise-dominated or flat-spectrum matrices. For those regimes, certified multi-pass Block Krylov (`rsvd_certified` / `adaptive_rsvd`) is the default route.
+- **Honest spectral routing.** Single-pass `StreamingSketch` is inflated on noise-dominated or flat-spectrum matrices. For those regimes, certified multi-pass Block Krylov (`rsvd_certified` / `adaptive_rsvd`) is the default route.
 
 ---
+
+## Shipped in v0.3.0
+
+- Unified 96-byte `HSK2` serialization across CPU, CUDA, and DuckDB, with automatic read-only `HSK1` compatibility and cross-family merge rejection. Pure SparseStack is available across backends with `zeta` values 4 or 6.
+- Migrated native Python bindings to `nanobind >= 3.1`, with event-synchronized zero-copy DLPack exchange.
+- Added an internal `std::thread` pool, 2D-tiled CPU Nyström, PCG status reporting through `PcgStatus`, and native centered CPU `HSKPCA`.
+- Added three-way CUDA implicit-kernel dispatch, register-fused RBF products, opt-in FP32 compute, and differentiable RBF VJP support through `hsk.ml.rbf_kernel_matmul`.
+- Added sparse CUDA Block Krylov and `HSKPCA`, DuckDB `hsk_sketch_dense_agg` and configurable `hsk_sketch_sparsestack_agg`, a shared operator cache, and portable `manylinux_2_28` static DuckDB extensions.
+- Added Windows `clang-cl` SIMD wheels, fast RSVD `eora_quant_repair`, clone-safe sklearn estimators, and the `scripts/check_docs_api.py` documentation gate.
 
 ## Shipped in v0.2.0 (Apache 2.0)
 
@@ -50,47 +59,13 @@ Where `hsk-sdk` is heading, in priority order, along with what is deliberately n
 
 ---
 
-## Next: v0.2.1 (Performance, Mixed Precision & Bugfix Patch)
+## Next: v0.3.1 / v0.4.0
 
-Strictly backward-compatible patch; zero wire-format changes (88-byte `HSK1` stays frozen) and zero breaking return-signature changes.
-
-### 7. DuckDB connector bugfix & `HSKDriftDetector` hardening
-- Fix `hydrate_from_duckdb` so Arrow tables registered via `con.register(...)` on DuckDB `2.0.x` connections are visible directly without requiring `CREATE TABLE` materialization.
-- Document `HSKDriftDetector.score_z()` / `predict()` return shapes explicitly and harden empty/all-zero sparse window handling.
-
-### 8. CPU 2D-tiled Nyström & native centered CPU `HSKPCA`
-- Replace 1D row-only tiling in `native/nystrom_cpu.hpp` with L2/L3-resident 2D block tiling (`k_tile_r x k_tile_c`) plus OpenMP (Linux/Windows) and `std::thread` (macOS) multi-threading.
-- Add a native centered dense/CSR Krylov fast path for `HSKPCA(center=True, device="cpu")` to eliminate Python `LinearOperator` overhead.
-
-### 9. Opt-in FP32 mixed-precision CUDA (Nyström + Krylov) & CUDA 13 wheels
-- Add opt-in `compute_dtype="fp32"` (`"fp64"` remains default) to `hsk.nystrom` and `rsvd_certified(..., device="cuda")` to bypass Turing/Ampere FP64 cliffs, keeping core factorizations in FP64 and enforcing a mandatory final true-residual check on PCG exit.
-- Eliminate CPU-side `float32 -> float64` widening in CUDA Block Krylov and its pinned ring-buffer slots (`native/hsk_cuda.cuh:2907` currently allocates `sizeof(double)` ring slots), and pipeline the HMT residual pass inside the double-buffered traversal.
-- Add dual CUDA 12 + CUDA 13 Linux wheel support with un-suffixed CUDA 13 runtime preloading.
-
-### 10. `eora_quant_repair` 5–10× GPU speedup & doc-to-code CI gate
-- Default `eora_quant_repair` to tall-oriented FP32 GPU randomized SVD (`svd_method="rsvd"`, `power_iters=3`), cache thin QR-SVD whiteners on `TorchSparseStackActivationSketch` across shared activation streams, add optional `check_finite: bool = True` on `.update()`, and fix low-precision CUDA dtype dispatch.
-- Enforce an automated zero-token AST doc-to-code auditor (`scripts/check_docs_api.py`) in CI.
-
----
-
-## Next: v0.3.0 (`HSK2`, General Operators & Geometry-Aware Primitives)
-
-### 11. Opt-in `HSK2` Pure SparseStack (CPU $\leftrightarrow$ CUDA $\leftrightarrow$ DuckDB)
-- Ship coupled two-sided Pure SparseStack ($\zeta \in \lbrace 4, 6 \rbrace$, balanced blocks preserving $\mathbb{E}[S^\top S] = I$, bit-identical `SplitMix64` word-slicing) to eliminate rank collapse on extreme-coherence / hub-heavy streams and remove SRHT/FWHT overhead.
-- Introduce a 96-byte little-endian `HSK2` binary header while keeping 88-byte `HSK1` 100% backward-compatible, and upgrade `HSKTruncatedSVD` row-folding to multi-hash ($\zeta \ge 4$).
-
-### 12. General matrix-free NLA primitives
-- Add matrix-free PSD Nyström (`nystrom_operator_fit`), variance-reduced trace/log-determinant estimation (`hutchpp_trace` / `nystrom_logdet`), and a certified symmetric Block Krylov eigensolver (`reigh_certified`, `which="LA"|"SA"`).
-- Add automatic exact-SVD/eigh crossover guards when `rank + oversample >= 0.30 * min(m, n)` on in-memory dense matrices.
-
-### 13. Geometry-aware streaming & ANNS primitives
-- **`TallSkinnyStream`:** Exact online turnstile Gram tracking ($8 d^2$ bytes, zero sketching error) for tall-skinny streams ($P \gg d, d \le 2{,}048$).
-- **`HSKPCA.orthogonal_rotation()`:** Full energy-sorted orthogonal basis export for progressive-pruning ANNS/HNSW engines.
-- **`HSKDriftDetector` sampling-density guard & dense-stream mode.**
-
-### 14. Optional `hsk.ml.jax` (TPU/multi-GPU), plugin registry & distribution
-- Optional `hsk.ml.jax` extra (`pip install hsk-sdk[jax]`) with explicit `jax.shard_map` TSQR Block Krylov SVD and ring-`ppermute` 2D-tiled Implicit Nyström + static-shape batched PCG (`Precision.HIGHEST` default).
-- Standard `importlib.metadata.entry_points` plugin registry (`hsk.backends`, `hsk.connectors`), macOS Accelerate evaluation, and DuckDB `2.0.x` custom/community extension distribution.
+- Unify backend capability reporting and routing policy.
+- Drive workspace and tile sizing from memory budgets.
+- Build a unified cross-backend numerical and gradient property-test suite.
+- Simplify the batch versus streaming sklearn estimator lifecycle.
+- Continue remaining roadmap work on general matrix-free NLA operators, `TallSkinnyStream`, and optional `hsk.ml.jax`.
 
 ---
 

@@ -1,3 +1,4 @@
+import struct
 import tracemalloc
 
 import numpy as np
@@ -5,6 +6,13 @@ import pytest
 import scipy.sparse as sp
 import hsk
 from hsk import engine as _eng
+
+
+def test_public_export_coherence_without_optional_imports():
+    import hsk.ml as hsk_ml
+
+    assert all(hasattr(hsk, name) for name in hsk.__all__)
+    assert hsk_ml.__all__ == [*hsk_ml._SUBMODULES, *hsk_ml._EXPORTS.keys()]
 
 
 @pytest.mark.parametrize("idx_dtype", [np.int32, np.int64])
@@ -121,11 +129,14 @@ def test_finalize_clamps_k_to_rank():
         sk.finalize(0)
 
 
-@pytest.mark.skipif(hsk.BACKEND != "native", reason="HSK1 blobs require native backend")
+@pytest.mark.skipif(hsk.BACKEND != "native", reason="HSK2/HSK1 blobs require native backend")
 def test_corrupt_blob_raises_expected_errors():
     sk = hsk.StreamingSketch(50, 40, rank=4, seed=1)
     sk.update_coo([0, 1], [2, 3], [1.5, -2.0])
     blob = sk.to_bytes()
+    assert blob[:4] == b"HSK2"
+    assert len(blob) == hsk.HEADER_BYTES + sk.memory_bytes()
+    assert hsk.HEADER_BYTES == 96 and hsk.HEADER_BYTES_V1 == 88
 
     target = hsk.StreamingSketch(50, 40, rank=4, seed=1)
     target.update_coo([4], [5], [3.0])
@@ -143,9 +154,9 @@ def test_corrupt_blob_raises_expected_errors():
         with pytest.raises(ValueError):
             hsk.StreamingSketch.inspect_bytes(bad_header)
 
-    # Flipped payload byte (after 88-byte header) -> RuntimeError (checksum mismatch)
+    # Flipped payload byte (after 96-byte header) -> RuntimeError (checksum mismatch)
     flipped = bytearray(blob)
-    flipped[96] ^= 0xFF
+    flipped[104] ^= 0xFF
     bad_payload = bytes(flipped)
     with pytest.raises(RuntimeError):
         hsk.StreamingSketch.from_bytes(bad_payload)
@@ -157,6 +168,105 @@ def test_corrupt_blob_raises_expected_errors():
     # Failed load_bytes/merge_bytes must leave target sketch untouched
     np.testing.assert_array_equal(target.yt, yt_before)
     np.testing.assert_array_equal(target.w, w_before)
+
+
+@pytest.mark.skipif(hsk.BACKEND != "native", reason="HSK2/HSK1 blobs require native backend")
+def test_hsk1_readonly_compat_and_o27_noncontiguous_memoryview():
+    sk = hsk.StreamingSketch(50, 40, rank=4, oversample=6, core_factor=3.0, c_factor=8.0, seed=42)
+    sk.update_coo([0, 1, 2], [3, 4, 5], [1.5, -2.0, 0.75])
+    hsk2_blob = sk.to_bytes()
+    assert hsk2_blob[:4] == b"HSK2"
+    assert len(hsk2_blob) == 96 + sk.memory_bytes()
+
+    hdr2 = hsk.StreamingSketch.inspect_bytes(hsk2_blob)
+    assert hdr2["version"] == 2
+    assert hdr2["sketch_family"] == "hybrid"
+    assert hdr2["c_factor"] == 8.0
+
+    # Synthesize bit-exact legacy 88-byte HSK1 blob from HSK2 blob (same payload & checksum)
+    hsk1_blob = struct.pack("<II", 0x314B5348, 1) + hsk2_blob[8:80] + hsk2_blob[88:]
+    assert hsk1_blob[:4] == b"HSK1"
+    assert len(hsk1_blob) == 88 + sk.memory_bytes()
+
+    hdr1 = hsk.StreamingSketch.inspect_bytes(hsk1_blob)
+    assert hdr1["version"] == 1
+    assert hdr1["sketch_family"] == "hybrid"
+    assert (hdr1["m"], hdr1["n"], hdr1["rank"], hdr1["seed"]) == (50, 40, 4, 42)
+
+    sk_from_v1 = hsk.StreamingSketch.from_bytes(hsk1_blob)
+    np.testing.assert_array_equal(sk_from_v1.yt, sk.yt)
+    np.testing.assert_array_equal(sk_from_v1.w, sk.w)
+    # Re-serializing emits unified 96-byte HSK2
+    assert sk_from_v1.to_bytes()[:4] == b"HSK2"
+
+    # load_bytes and merge_bytes accept legacy 88-byte HSK1
+    sk_load = hsk.StreamingSketch(50, 40, rank=4, oversample=6, core_factor=3.0, c_factor=8.0, seed=42)
+    sk_load.load_bytes(hsk1_blob)
+    np.testing.assert_array_equal(sk_load.yt, sk.yt)
+    sk_load.merge_bytes(hsk1_blob)
+    np.testing.assert_allclose(sk_load.yt, 2.0 * sk.yt, rtol=1e-13, atol=1e-13)
+
+    # O27: non-contiguous memoryview MUST be rejected with ValueError
+    nc_ro = memoryview(bytearray(200))[::2]
+    with pytest.raises(ValueError):
+        hsk.StreamingSketch.from_bytes(nc_ro)
+    with pytest.raises(ValueError):
+        hsk.StreamingSketch.inspect_bytes(nc_ro)
+    with pytest.raises(ValueError):
+        sk_load.load_bytes(nc_ro)
+    with pytest.raises(ValueError):
+        sk_load.merge_bytes(nc_ro)
+    nc_w = memoryview(bytearray(sk.blob_size * 2))[::2]
+    with pytest.raises(ValueError):
+        sk.write_into(nc_w)
+
+
+@pytest.mark.parametrize("zeta", [4, 6])
+def test_pure_sparsestack_python_lifecycle_and_cross_family_rejection(zeta):
+    rng = np.random.default_rng(100 + zeta)
+    m, n, rank = 64, 48, 4
+    U0, _ = np.linalg.qr(rng.standard_normal((m, rank)))
+    V0, _ = np.linalg.qr(rng.standard_normal((n, rank)))
+    s0 = np.array([20.0, 12.0, 7.0, 4.0])
+    A = (U0 * s0) @ V0.T
+
+    sk_ss = hsk.StreamingSketch(
+        m, n, rank=rank, oversample=10, core_factor=4.0, seed=777,
+        sketch_family="sparsestack", zeta_omega=zeta, zeta_psi=zeta,
+    )
+    assert sk_ss.p.sketch_family == "sparsestack"
+    assert sk_ss.p.zeta_omega == zeta and sk_ss.p.zeta_psi == zeta
+    sk_ss.update_dense(A)
+
+    U, S, V = sk_ss.finalize(rank)
+    np.testing.assert_allclose(S, s0, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose((U * S) @ V.T, A, rtol=1e-4, atol=1e-4)
+
+    # Cross-family merge rejection
+    sk_hyb = hsk.StreamingSketch(m, n, rank=rank, oversample=10, core_factor=4.0, seed=777)
+    with pytest.raises(ValueError):
+        sk_ss.merge(sk_hyb)
+    with pytest.raises(ValueError):
+        sk_hyb.merge(sk_ss)
+
+    # Invalid zeta raises ValueError
+    with pytest.raises(ValueError):
+        hsk.StreamingSketch(m, n, rank=rank, sketch_family="sparsestack", zeta_omega=5, zeta_psi=4)
+
+    if hsk.BACKEND == "native":
+        blob = sk_ss.to_bytes()
+        assert blob[:4] == b"HSK2"
+        assert len(blob) == 96 + sk_ss.memory_bytes()
+        hdr = hsk.StreamingSketch.inspect_bytes(blob)
+        assert hdr["version"] == 2 and hdr["sketch_family"] == "sparsestack"
+        assert hdr["zeta_omega"] == zeta and hdr["zeta_psi"] == zeta
+        sk_rt = hsk.StreamingSketch.from_bytes(blob)
+        assert sk_rt.p.sketch_family == "sparsestack"
+        assert sk_rt.p.zeta_omega == zeta and sk_rt.p.zeta_psi == zeta
+        np.testing.assert_array_equal(sk_rt.yt, sk_ss.yt)
+        np.testing.assert_array_equal(sk_rt.w, sk_ss.w)
+        with pytest.raises(ValueError):
+            sk_hyb.merge_bytes(blob)
 
 
 def test_zero_copy_helpers_and_memory_ceiling():

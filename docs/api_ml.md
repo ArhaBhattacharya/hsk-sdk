@@ -30,7 +30,8 @@ Drop-in `TruncatedSVD` estimator.
 
 * `mode="certified"`: Batch Block Krylov SVD (`rsvd_certified`).
 * `mode="streaming"`: Backed by `StreamingSketch`, supporting `.partial_fit(X, row_ids=None)`, `.unlearn(X, row_ids=None)`, and `.merge(other)`.
-* **`row_buckets`**: Optional CountSketch row-folding dimension ($\ge \max(4096, 8 k^2)$ where $k$ = `n_components`) for unbounded multi-batch streaming without knowing total rows in advance.
+* **`row_buckets`**: Optional CountSketch row-folding dimension ($\ge \max(4096, 8 k^2)$ where $k$ = `n_components`) for unbounded multi-batch streaming without knowing total rows in advance. `None` leaves row folding disabled.
+* Estimator parameter validation is lazy to preserve `sklearn.base.clone()` behavior. Validation and stream initialization occur in `fit()` or `partial_fit()`.
 * **Fitted attributes:**
   * **`.components_`** : *ndarray of shape (k, n)* — Top-$k$ right singular vectors $V^\top$ (where $k$ is at most `n_components`).
   * **`.singular_values_`** : *ndarray of shape (k,)* — Singular values of the training data.
@@ -60,7 +61,7 @@ HSKPCA(
 
 Certified and streaming PCA with $O(m+n)$ implicit rank-1 mean centering and optional rank-2 collaborative-filtering bias probing (`user_bias`, `item_bias`).
 
-* *CUDA Note:* `HSKPCA(mode="certified", device="cuda")` supports dense centering (materializing the centered matrix on host before GPU upload) and raises `ValueError` for centered sparse matrices (use `device="cpu"` or `HSKTruncatedSVD(device="cuda")`).
+* Centered sketch updates are deferred while `mean_`, `user_bias_`, and `item_bias_` are maintained immediately. `mode="certified", center=True` uses native centered CPU and dense/sparse CUDA solver paths. `user_bias=True` is CPU-only.
 * **Fitted attributes:**
   * **`.components_`** : *ndarray of shape (k, n)* — Principal axes $V^\top$.
   * **`.singular_values_`** : *ndarray of shape (k,)* — Singular values corresponding to each component.
@@ -97,6 +98,8 @@ HSKDriftDetector(
 
 Streaming spectral subspace drift detector wrapping `RollingFactorStream`.
 
+Parameter checking and `RollingFactorStream` creation occur on the first `partial_fit()`. Calling scoring methods before fitting raises scikit-learn `NotFittedError`. `score_z()` and `predict()` return one-dimensional NumPy arrays, including shape `(1,)` for one batch. Use `.item()` when a scalar is needed. Empty and zero-valued sparse windows are handled safely. The detector has no `observe()` method.
+
 * **`partial_fit(X, y=None)`**: Accepts `(rows, cols, vals)` tuple, SciPy sparse, or 2-D dense array of shape `(m, n)`.
 * **`score_samples(X=None)` / `score_z(X=None)` / `predict(X=None)`**: Always return 1-D NumPy arrays (shape `(1,)` when `X=None` or single batch; use `.item()` for scalar extraction).
 
@@ -110,8 +113,12 @@ Streaming spectral subspace drift detector wrapping `RollingFactorStream`.
 * **`init_pissa_adapter(linear_layer, rank, *, oversample=8, power_iters=2, seed=42) -> tuple[nn.Module, dict]`**: Principal Singular Values and Singular Vectors Adaptation ($W_{\text{frozen}} = W - B_0 A_0$).
 * **`HSKSparseIterableDataset(csr_stream, V_proj, mean=None, dtype=torch.float32, *, batch_size=None)`**: Multi-worker-safe `IterableDataset` projecting SciPy CSR chunks via $V_{\text{proj}}$ without densifying.
 * **`build_warmstart_projection(V, mean=None, freeze=False) -> nn.Linear`**: Constructs a linear layer computing $(x - \mu) V$.
-* **`TorchSparseStackActivationSketch(in_features, sketch_size=1024, zeta=4, seed=42, device="cuda", dtype=torch.float64)`**: Pure-PyTorch activation sketch (`index_add_`, autocast disabled) supporting `.update()`, `.unlearn()`, `.merge()`, `.clear()`, and `.gram()`.
-* **`eora_quant_repair(W_fp, W_quant, act_sketch, rank=64, damping_ratio=0.1) -> tuple[Tensor, Tensor]`**: Returns `(B, A)` minimizing activation-weighted quantization error. Uses `float32` on CUDA when both `W_fp` and `act_sketch` are `float32` (and on MPS), else `float64`.
+* **`rbf_kernel_matmul(X_A, Omega, X_B=None, *, gamma=0.05, k_tile=1024)`**: Differentiable CPU/CUDA RBF kernel product with PyTorch autograd.
+* **`TorchSparseStackActivationSketch(in_features, sketch_size=1024, zeta=4, seed=42, device="cuda", dtype=torch.float64)`**: Supports `.update(..., check_finite=True)`, `.unlearn()`, `.merge()`, `.clear()`, and `.gram()`. Its `_version` advances on mutation, `.get_whitener()` provides a cached thin whitener, and the default FP64 accumulator supports safer cancellation.
+* **`eora_quant_repair(W_fp, W_quant, act_sketch, rank=64, damping_ratio=0.1, *, svd_method="rsvd", oversample=16, power_iters=3, compute_dtype="auto", seed=42)`**: Returns `(B, A)`. Exact SVD is selected only when requested or when the target rank reaches the implementation's `0.30 * min(m, n)` crossover. `compute_dtype` selects automatic, FP32, or FP64 work precision.
+* `HSKSparseIterableDataset(..., batch_size=None)` yields a full projected chunk tensor. When `batch_size` is set, row indices are sharded across workers. Projection uses FP32.
+
+The Qwen2.5 32B/72B RHT plus 4-bit EoRA calibration recipe uses `s=1024`, `abits=4`, and `g=64`. The measured WT-2 perplexities were 5.1705 and 8.3515, and GSM8K TF-Acc (200) was 84.55% and 80.49%, respectively. Evaluation used simulated BF16.
 
 ---
 
@@ -134,9 +141,9 @@ hydrate_from_duckdb(
 )
 ```
 
-Hydrates a `StreamingSketch`, `HSKTruncatedSVD`, or `HSKPCA` from raw `HSK1` bytes or a DuckDB connection/relation/result.
+Hydrates a `StreamingSketch`, `HSKTruncatedSVD`, or `HSKPCA` from `HSK2` bytes or a DuckDB connection/relation/result. The native reader also accepts legacy `HSK1` bytes.
 
-* *v0.2.0 Note:* When passing a DuckDB connection with `query=...`, `v0.2.0` executes on a child `.cursor()`; materialize PyArrow tables via `CREATE TABLE t AS SELECT * FROM arrow_tbl` rather than `con.register(...)`.
+When passed a DuckDB connection and `query=...`, the connector executes through the connection directly. Registered Arrow views created with `con.register(...)` remain visible to that query.
 
 ### `update_from_arrow`
 
@@ -153,3 +160,5 @@ update_from_arrow(
 ```
 
 Zero-copy COO ingestion from PyArrow `RecordBatch`/`Table`, Polars `DataFrame`, Arrow PyCapsule (`__arrow_c_stream__`/`__arrow_c_array__`), or SciPy CSR. Raises `ValueError` if any Arrow column contains nulls.
+
+`pa.RecordBatchReader` and objects exposing `__arrow_c_stream__` are consumed batch by batch. The connector does not call `.read_all()` on streaming readers.

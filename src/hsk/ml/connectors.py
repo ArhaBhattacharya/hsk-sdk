@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from typing import Any
 
 import numpy as np
@@ -41,7 +42,7 @@ def _extract_blob_from_row(
 
     if isinstance(val, (bytes, bytearray, memoryview)):
         return val
-    raise TypeError(f"Expected HSK1 blob (bytes/bytearray/memoryview), got {type(val).__name__}")
+    raise TypeError(f"Expected HSK2 blob (read-only HSK1 is also accepted) (bytes/bytearray/memoryview), got {type(val).__name__}")
 
 
 def hydrate_from_duckdb(
@@ -54,12 +55,21 @@ def hydrate_from_duckdb(
     mode: str = "streaming",
     **estimator_kwargs,
 ):
-    """Hydrate a StreamingSketch, HSKTruncatedSVD, or HSKPCA from raw HSK1 bytes or a DuckDB connection/result."""
+    """Hydrate a StreamingSketch, HSKTruncatedSVD, or HSKPCA from raw HSK2 bytes (or read-only legacy HSK1 bytes) or a DuckDB connection/result."""
     if isinstance(con_or_blob, (bytes, bytearray, memoryview)):
         blob = con_or_blob
     elif hasattr(con_or_blob, "execute") and query is not None:
-        cur = con_or_blob.cursor() if hasattr(con_or_blob, "cursor") else con_or_blob
-        is_child_cursor = cur is not con_or_blob
+        duckdb_mod = sys.modules.get("duckdb")
+        is_duckdb_con = (
+            duckdb_mod is not None
+            and isinstance(con_or_blob, getattr(duckdb_mod, "DuckDBPyConnection", ()))
+        ) or (hasattr(con_or_blob, "execute") and hasattr(con_or_blob, "register"))
+        if is_duckdb_con or not hasattr(con_or_blob, "cursor"):
+            cur = con_or_blob
+            is_child_cursor = False
+        else:
+            cur = con_or_blob.cursor()
+            is_child_cursor = cur is not con_or_blob
         res = None
         completed = False
         try:
@@ -115,7 +125,7 @@ def hydrate_from_duckdb(
         raise ValueError("query=... is required when passing a DuckDB connection")
     else:
         raise TypeError(
-            "con_or_blob must be raw HSK1 bytes/bytearray/memoryview or a DuckDB connection/relation/result"
+            "con_or_blob must be raw HSK2 bytes (read-only HSK1 is also accepted), bytearray/memoryview, or a DuckDB connection/relation/result"
         )
 
     if isinstance(estimator_or_cls, StreamingSketch):
@@ -211,7 +221,7 @@ def update_from_arrow(
     val_col: str = "val",
     scale: float = 1.0,
 ):
-    """Ingest COO triplets from PyArrow RecordBatch/Table, Polars DataFrame, Arrow PyCapsule, or SciPy CSR."""
+    """Ingest COO triplets from PyArrow RecordBatch/RecordBatchReader/Table, Polars DataFrame, Arrow PyCapsule, or SciPy CSR."""
     s = float(scale)
     if not math.isfinite(s):
         raise ValueError("update_from_arrow: scale must be finite")
@@ -226,20 +236,35 @@ def update_from_arrow(
 
     import pyarrow as pa
 
-    if not isinstance(obj, (pa.RecordBatch, pa.Table)):
-        if hasattr(obj, "__arrow_c_stream__"):
-            obj = pa.RecordBatchReader.from_stream(obj).read_all()
-        elif hasattr(obj, "__arrow_c_array__"):
-            obj = pa.record_batch(obj)
-        else:
-            raise TypeError(
-                f"Expected PyArrow RecordBatch/Table, Polars DataFrame, Arrow PyCapsule, or SciPy sparse, got {type(obj).__name__}"
-            )
-
     if isinstance(obj, pa.RecordBatch):
         _update_from_record_batch(sketch, obj, row_col, col_col, val_col, s)
         return sketch
 
-    for batch in obj.to_batches():
+    if isinstance(obj, pa.RecordBatchReader):
+        for batch in obj:
+            _update_from_record_batch(sketch, batch, row_col, col_col, val_col, s)
+        return sketch
+
+    if isinstance(obj, pa.Table):
+        for batch in obj.to_batches():
+            _update_from_record_batch(sketch, batch, row_col, col_col, val_col, s)
+        return sketch
+
+    if hasattr(obj, "__arrow_c_stream__"):
+        reader = pa.RecordBatchReader.from_stream(obj)
+        try:
+            for batch in reader:
+                _update_from_record_batch(sketch, batch, row_col, col_col, val_col, s)
+        finally:
+            if hasattr(reader, "close") and callable(reader.close):
+                reader.close()
+        return sketch
+
+    if hasattr(obj, "__arrow_c_array__"):
+        batch = pa.record_batch(obj)
         _update_from_record_batch(sketch, batch, row_col, col_col, val_col, s)
-    return sketch
+        return sketch
+
+    raise TypeError(
+        f"Expected PyArrow RecordBatch/RecordBatchReader/Table, Polars DataFrame, Arrow PyCapsule, or SciPy sparse, got {type(obj).__name__}"
+    )

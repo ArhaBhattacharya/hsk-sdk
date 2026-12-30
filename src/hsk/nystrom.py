@@ -17,7 +17,9 @@ PCG preconditioner: P^-1 = (lambda_k + lam) U (Lambda + lam I)^-1 U^T + (I - U U
 """
 from __future__ import annotations
 
+from enum import IntEnum
 import math
+import operator
 from typing import Literal, NamedTuple
 
 import numpy as np
@@ -30,10 +32,18 @@ KernelName = Literal["rbf", "linear", "cosine"]
 _KERNELS = ("rbf", "linear", "cosine")
 
 __all__ = [
-    "NystromFactors", "PcgResult", "BatchedPcgResult",
+    "NystromFactors", "PcgStatus", "PcgResult", "BatchedPcgResult",
+    "set_num_threads", "get_num_threads",
     "implicit_kernel_matmul", "implicit_nystrom_fit",
     "nystrom_pcg_solve", "nystrom_pcg_solve_batched", "implicit_kernel_predict",
 ]
+
+
+class PcgStatus(IntEnum):
+    CONVERGED = 0
+    MAX_ITERS = 1
+    ZERO_RHS = 2
+    BREAKDOWN = 3
 
 
 class NystromFactors(NamedTuple):
@@ -46,14 +56,17 @@ class PcgResult(NamedTuple):
     alpha: np.ndarray
     iters: int
     rel_residual: float
+    status: PcgStatus = PcgStatus.CONVERGED
 
 
 class BatchedPcgResult(NamedTuple):
-    alpha: np.ndarray            # n x num_rhs
+    alpha: np.ndarray                 # n x num_rhs
     iters: int
-    rel_residual: float          # max over columns
-    col_iters: np.ndarray        # per-column iterations
-    col_rel_residual: np.ndarray # per-column ||r_j|| / ||b_j||
+    rel_residual: float               # max over columns
+    col_iters: np.ndarray             # per-column iterations
+    col_rel_residual: np.ndarray      # per-column ||r_j|| / ||b_j||
+    status: PcgStatus = PcgStatus.CONVERGED
+    col_status: tuple[PcgStatus, ...] = ()
 
 
 # ----------------------------------------------------------------------------
@@ -81,13 +94,24 @@ def _check_kernel(kernel: str, gamma: float) -> tuple[str, float]:
     return kernel, g
 
 
-def _as_features(X, name: str = "X") -> np.ndarray:
-    a = np.ascontiguousarray(X, dtype=np.float64)
+def _as_features(X, name: str = "X", dtype=np.float64) -> np.ndarray:
+    a = np.ascontiguousarray(X, dtype=dtype)
     if a.ndim != 2 or a.shape[0] < 1 or a.shape[1] < 1:
         raise ValueError(f"{name} must be a non-empty 2-D array (rows x d)")
     if not np.isfinite(a).all():
         raise ValueError(f"{name}: non-finite feature values")
     return a
+
+
+def _compute_dtype_name(value: str, device: str) -> tuple[str, np.dtype]:
+    aliases = {"float64": "float64", "fp64": "float64", "float32": "float32", "fp32": "float32"}
+    try:
+        name = aliases[value]
+    except (KeyError, TypeError):
+        raise ValueError("compute_dtype must be 'float64'/'fp64' or 'float32'/'fp32'") from None
+    if name == "float32" and device == "cpu":
+        raise ValueError("compute_dtype='float32' is supported only on device='cuda'")
+    return name, np.dtype(name)
 
 
 def _check_k_tile(k_tile: int) -> int:
@@ -100,34 +124,79 @@ def _check_k_tile(k_tile: int) -> int:
 # ----------------------------------------------------------------------------
 # NumPy reference implementation (mirrors native/nystrom_cpu.hpp line for line)
 # ----------------------------------------------------------------------------
+def set_num_threads(n: int) -> None:
+    """Set internal CPU workers (1..64, capped); NumPy runs without an HSK pool.
+
+    This does not configure the thread count of NumPy's BLAS implementation.
+    """
+    n = operator.index(n)
+    if n < 1:
+        raise ValueError("num_threads must be >= 1")
+    if _native() is not None:
+        _native().set_num_threads(min(n, 64))
+
+
+def get_num_threads() -> int:
+    """Return internal CPU workers; NumPy and EIGEN_DONT_PARALLELIZE use 1."""
+    return int(_native().get_num_threads()) if _native() is not None else 1
+
+
+def _unit_rows(X):
+    scale = np.max(np.abs(X), axis=1)
+    S = X / np.where(scale > 0.0, scale, 1.0)[:, None]
+    norms = np.sqrt(np.einsum("ij,ij->i", S, S))
+    return S / np.where(norms > 0.0, norms, 1.0)[:, None]
+
+
+def _np_prepare_kernel(kernel, XA, XB, symmetric):
+    na = nb = None
+    if kernel == "cosine":
+        XA = _unit_rows(XA)
+        XB = XA if symmetric else _unit_rows(XB)
+    elif kernel == "rbf":
+        with np.errstate(over="ignore", invalid="ignore"):
+            na = np.einsum("ij,ij->i", XA, XA)
+            nb = na if symmetric else np.einsum("ij,ij->i", XB, XB)
+        if not (np.isfinite(na).all() and np.isfinite(nb).all()):
+            raise ValueError("implicit_kernel_matmul: squared row norms overflowed / non-finite")
+    return XA, XB, na, nb
+
+
 def _gram_to_kernel(G: np.ndarray, kernel: str, na, nb, gamma: float) -> np.ndarray:
-    if kernel == "linear":
+    if kernel != "rbf":  # cosine features already have unit norm
         return G
-    if kernel == "rbf":
-        d2 = np.maximum(0.0, na[:, None] + nb[None, :] - 2.0 * G)
-        return np.exp(-gamma * d2)
-    denom = np.sqrt(na[:, None] * nb[None, :])
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return np.where(denom > 1e-30, G / np.where(denom > 1e-30, denom, 1.0), 0.0)
+    with np.errstate(over="ignore", invalid="ignore"):
+        d2 = na[:, None] + nb[None, :] - 2.0 * G
+    if not np.isfinite(d2).all():
+        raise ValueError("implicit_kernel_matmul: squared distances overflowed / non-finite")
+    with np.errstate(over="ignore", under="ignore"):
+        return np.exp(-gamma * np.maximum(0.0, d2))
 
 
-def _np_kernel_matmul(kernel, XA, XB, gamma, Om, k_tile, symmetric):
+def _np_kernel_matmul(kernel, XA, XB, gamma, Om, k_tile, symmetric, prepared=None):
+    XA, XB, na, nb = (_np_prepare_kernel(kernel, XA, XB, symmetric)
+                      if prepared is None else prepared)
     m, n = XA.shape[0], XB.shape[0]
     Y = np.zeros((m, Om.shape[1]), dtype=np.float64)
     if Om.shape[1] == 0:
         return Y
-    na = np.einsum("ij,ij->i", XA, XA) if kernel != "linear" else None
-    nb = (na if symmetric else np.einsum("ij,ij->i", XB, XB)) if kernel != "linear" else None
-    for i0 in range(0, m, k_tile):
-        i1 = min(m, i0 + k_tile)
-        j_start = i0 if symmetric else 0
-        for j0 in range(j_start, n, k_tile):
-            j1 = min(n, j0 + k_tile)
+    if kernel != "rbf" and XA.shape[1] * (m + n) < m * n:
+        return XA @ (XB.T @ Om)
+    br, bc = min(k_tile, 256), min(k_tile, 512)
+    for i0 in range(0, m, br):
+        i1 = min(m, i0 + br)
+        if symmetric:
+            G = XA[i0:i1] @ XB[i0:i1].T
+            G = _gram_to_kernel(G, kernel, None if na is None else na[i0:i1],
+                                None if nb is None else nb[i0:i1], gamma)
+            Y[i0:i1] += G @ Om[i0:i1]
+        for j0 in range(i1 if symmetric else 0, n, bc):
+            j1 = min(n, j0 + bc)
             G = XA[i0:i1] @ XB[j0:j1].T
             G = _gram_to_kernel(G, kernel, None if na is None else na[i0:i1],
                                 None if nb is None else nb[j0:j1], gamma)
             Y[i0:i1] += G @ Om[j0:j1]
-            if symmetric and j0 > i0:
+            if symmetric:
                 Y[j0:j1] += G.T @ Om[i0:i1]
     return Y
 
@@ -149,10 +218,20 @@ def _np_nystrom_fit(X, kernel, gamma, rank, oversample, power_iters, shift_eps, 
     k = min(rank, n)
     l = min(k + oversample, n)
     Om = _orth(fill_gaussian_splitmix64(n * l, seed).reshape((n, l), order="F"))
+    prepared = _np_prepare_kernel(kernel, X, X, True)
     for _ in range(power_iters):
-        Om = _orth(_np_kernel_matmul(kernel, X, X, gamma, Om, k_tile, True))
-    Y = _np_kernel_matmul(kernel, X, X, gamma, Om, k_tile, True)
-    nu_base = max(1e-14, shift_eps * float(np.linalg.norm(Y)))
+        Y = _np_kernel_matmul(kernel, X, X, gamma, Om, k_tile, True, prepared)
+        if not np.isfinite(Y).all():
+            raise ValueError("implicit_nystrom_fit: sketch overflowed / non-finite")
+        Om = _orth(Y)
+    Y = _np_kernel_matmul(kernel, X, X, gamma, Om, k_tile, True, prepared)
+    if not np.isfinite(Y).all():
+        raise ValueError("implicit_nystrom_fit: sketch overflowed / non-finite")
+    with np.errstate(over="ignore", invalid="ignore"):
+        shift = shift_eps * float(_safe_col_norms(Y.reshape(-1, 1))[0])
+    if not math.isfinite(shift):
+        raise ValueError("implicit_nystrom_fit: shift overflowed / non-finite")
+    nu_base = max(1e-14, shift)
     Y += nu_base * Om
     B = Om.T @ Y
     B = 0.5 * (B + B.T)
@@ -188,19 +267,25 @@ def _np_nystrom_fit(X, kernel, gamma, rank, oversample, power_iters, shift_eps, 
 
 def _np_pcg_batched(X, kernel, gamma, lam, B, U, Lam, tol, max_iters, k_tile):
     n, num_rhs = B.shape
+    prepared = _np_prepare_kernel(kernel, X, X, True)
+    if U is not None:
+        # S^2 - nu_total can leave positive roundoff in the numerical nullspace.
+        # Match the native relative floor so this noise cannot determine mu.
+        max_lam = float(Lam.max()) if Lam.size else 0.0
+        eps_active = 1e-12 * max_lam + 1e-12 * lam
+        selected = Lam + lam > eps_active
+        if not selected.all():
+            U, Lam = U[:, selected], Lam[selected]
     use_pc = U is not None and U.shape[1] > 0
     if use_pc:
-        mu = max(0.0, float(Lam[-1])) + lam
-        denom = Lam + lam
-        with np.errstate(divide="ignore", invalid="ignore"):
-            pc_scale = np.where(denom > 0.0, mu / np.where(denom > 0.0, denom, 1.0) - 1.0, 0.0)
+        mu = float(Lam.min()) + lam
+        pc_weight = mu / (Lam + lam)
 
     def precond(Rm):
         if not use_pc:
             return Rm.copy()
         T = U.T @ Rm
-        T *= pc_scale[:, None]
-        return Rm + U @ T
+        return (Rm - U @ T) + U @ (pc_weight[:, None] * T)
 
     Alpha = np.zeros((n, num_rhs), dtype=np.float64)
     b_norm = _safe_col_norms(B)
@@ -209,41 +294,84 @@ def _np_pcg_batched(X, kernel, gamma, lam, B, U, Lam, tol, max_iters, k_tile):
     active = b_norm > 0.0
     col_iters = np.zeros(num_rhs, dtype=np.int64)
     col_rel = np.where(active, 1.0, 0.0)
+    col_status = [PcgStatus.MAX_ITERS if active[j] else PcgStatus.ZERO_RHS for j in range(num_rhs)]
     if not active.any():
-        return BatchedPcgResult(Alpha, 0, 0.0, col_iters, col_rel)
+        return BatchedPcgResult(Alpha, 0, 0.0, col_iters, col_rel, PcgStatus.ZERO_RHS, tuple(col_status))
 
     Z = precond(R)
-    P = Z.copy()
     rz_old = np.einsum("ij,ij->j", R, Z)
+    unsafe = use_pc and pc_weight.min() < 32 * np.finfo(float).eps
+    if unsafe or np.any(active & ((rz_old <= 0.0) | ~np.isfinite(rz_old))):
+        use_pc = False
+        Z = R.copy()
+        rz_old = np.einsum("ij,ij->j", R, R)
+    P = Z.copy()
     rz_init = np.abs(rz_old)
     iters, rel = 0, 1.0
     for it in range(1, max_iters + 1):
-        active &= ~((rz_init == 0.0) | (np.abs(rz_old) <= 1e-30 * rz_init))
+        bad_rz = active & (~np.isfinite(rz_old) | ~(rz_old > 0.0) | (rz_old <= 1e-30 * rz_init))
+        if bad_rz.any():
+            for j in np.flatnonzero(bad_rz):
+                col_status[int(j)] = PcgStatus.BREAKDOWN
+            active &= ~bad_rz
         if not active.any():
             break
-        Ap = _np_kernel_matmul(kernel, X, X, gamma, P, k_tile, True) + lam * P
+        Ap = _np_kernel_matmul(kernel, X, X, gamma, P, k_tile, True, prepared) + lam * P
         pAp = np.einsum("ij,ij->j", P, Ap)
-        active &= (pAp > 0.0) & np.isfinite(pAp)
+        bad_pap = active & (~(pAp > 0.0) | ~np.isfinite(pAp))
+        if bad_pap.any():
+            for j in np.flatnonzero(bad_pap):
+                col_status[int(j)] = PcgStatus.BREAKDOWN
+            active &= ~bad_pap
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            step = np.where(active, rz_old / np.where(active, pAp, 1.0), 0.0)
+        bad_step = active & ~np.isfinite(step)
+        if bad_step.any():
+            for j in np.flatnonzero(bad_step):
+                col_status[int(j)] = PcgStatus.BREAKDOWN
+            active &= ~bad_step
+            step = np.where(active, step, 0.0)
         if not active.any():
             break
-        step = np.where(active, rz_old / np.where(active, pAp, 1.0), 0.0)
         Alpha += P * step
         R -= Ap * step
         iters = it
         cur = np.linalg.norm(R, axis=0)
-        col_rel = np.where(active, cur, col_rel)
-        col_iters = np.where(active, it, col_iters)
-        active &= ~(col_rel <= tol)
+        for j in range(num_rhs):
+            if active[j]:
+                col_rel[j] = float(cur[j])
+                col_iters[j] = it
+                if not math.isfinite(float(cur[j])):
+                    active[j] = False
+                    col_status[j] = PcgStatus.BREAKDOWN
+                elif float(cur[j]) <= tol:
+                    active[j] = False
+                    col_status[j] = PcgStatus.CONVERGED
         rel = float(col_rel.max())
         if not active.any():
             break
         Z = precond(R)
         rz_new = np.einsum("ij,ij->j", R, Z)
-        beta = np.where(active, rz_new / np.where(active, rz_old, 1.0), 0.0)
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            beta = np.where(active, rz_new / np.where(active, rz_old, 1.0), 0.0)
         P = np.where(active[None, :], Z + P * beta, P)
         rz_old = np.where(active, rz_new, rz_old)
+
+    for j in range(num_rhs):
+        if active[j] and float(col_rel[j]) <= tol:
+            col_status[j] = PcgStatus.CONVERGED
+    if any(st == PcgStatus.BREAKDOWN for st in col_status):
+        agg_status = PcgStatus.BREAKDOWN
+    elif any(st == PcgStatus.MAX_ITERS for st in col_status):
+        agg_status = PcgStatus.MAX_ITERS
+    elif all(st == PcgStatus.ZERO_RHS for st in col_status):
+        agg_status = PcgStatus.ZERO_RHS
+    else:
+        agg_status = PcgStatus.CONVERGED
+
     Alpha *= b_norm[None, :]
-    return BatchedPcgResult(Alpha, int(iters), float(rel), col_iters, col_rel)
+    return BatchedPcgResult(Alpha, int(iters), float(rel), col_iters, col_rel,
+                            agg_status, tuple(col_status))
 
 
 # ----------------------------------------------------------------------------
@@ -252,16 +380,19 @@ def _np_pcg_batched(X, kernel, gamma, lam, B, U, Lam, tol, max_iters, k_tile):
 def implicit_kernel_matmul(
     X_A, Omega, X_B=None, *, kernel: KernelName = "rbf", gamma: float = 0.05,
     k_tile: int = 1024, device: Literal["cpu", "cuda"] = "cpu",
+    compute_dtype: Literal["float64", "float32"] = "float64",
 ) -> np.ndarray:
     """Y = K(X_A, X_B) @ Omega without forming K. X_B=None uses the symmetric half-work path."""
     dev = _resolve_device(device)
+    compute_dtype, np_dtype = _compute_dtype_name(compute_dtype, dev)
     kernel, gamma = _check_kernel(kernel, gamma)
     kt = _check_k_tile(k_tile)
-    XA = _as_features(X_A, "X_A")
-    XB = XA if X_B is None else _as_features(X_B, "X_B")
+    feature_dtype = np_dtype if dev == "cuda" else np.float64
+    XA = _as_features(X_A, "X_A", dtype=feature_dtype)
+    XB = XA if X_B is None else _as_features(X_B, "X_B", dtype=feature_dtype)
     if XB.shape[1] != XA.shape[1]:
         raise ValueError("X_A and X_B must have the same number of features")
-    Om = np.asarray(Omega, dtype=np.float64)
+    Om = np.asarray(Omega, dtype=np_dtype if dev == "cuda" else np.float64)
     vec = Om.ndim == 1
     Om2 = Om[:, None] if vec else Om
     if Om2.ndim != 2 or Om2.shape[0] != XB.shape[0]:
@@ -270,7 +401,8 @@ def implicit_kernel_matmul(
         raise ValueError("Omega: non-finite values")
     if dev == "cuda":
         Y = np.asarray(_engine._get_cuda_module().kernel_matmul(
-            XA, np.asfortranarray(Om2), None if X_B is None else XB, kernel, gamma, kt))
+            XA, np.asfortranarray(Om2), None if X_B is None else XB, kernel, gamma, kt,
+            compute_dtype=compute_dtype))
     elif _native() is not None:
         Y = np.asarray(_native().kernel_matmul(XA, np.asfortranarray(Om2),
                                                None if X_B is None else XB, kernel, gamma, kt))
@@ -283,9 +415,11 @@ def implicit_nystrom_fit(
     X, *, kernel: KernelName = "rbf", gamma: float = 0.05, rank: int = 64,
     oversample: int = 16, power_iters: int = 0, shift_eps: float = 1e-12, seed: int = 42,
     k_tile: int = 1024, device: Literal["cpu", "cuda"] = "cpu",
+    compute_dtype: Literal["float64", "float32"] = "float64",
 ) -> NystromFactors:
     """Randomized Nystrom factors (U, Lambda, shift_used) of the PSD kernel matrix K(X, X)."""
     dev = _resolve_device(device)
+    compute_dtype, np_dtype = _compute_dtype_name(compute_dtype, dev)
     kernel, gamma = _check_kernel(kernel, gamma)
     kt = _check_k_tile(k_tile)
     rank, oversample, power_iters = int(rank), int(oversample), int(power_iters)
@@ -297,10 +431,11 @@ def implicit_nystrom_fit(
     sd = int(seed)
     if not 0 <= sd < 2**64:
         raise ValueError("seed must be in [0, 2**64)")
-    Xa = _as_features(X)
+    Xa = _as_features(X, dtype=np_dtype if dev == "cuda" else np.float64)
     if dev == "cuda":
         U, L, nu = _engine._get_cuda_module().nystrom_fit(
-            Xa, kernel, gamma, rank, oversample, power_iters, se, sd, kt)
+            Xa, kernel, gamma, rank, oversample, power_iters, se, sd, kt,
+            compute_dtype=compute_dtype)
         return NystromFactors(np.asarray(U), np.asarray(L), float(nu))
     if _native() is not None:
         U, L, nu = _native().nystrom_fit(Xa, kernel, gamma, rank, oversample, power_iters, se, sd, kt)
@@ -335,6 +470,8 @@ def _prep_pcg(X, B, lam, kernel, gamma, factors, tol, max_iters, k_tile):
             raise ValueError("factors do not match X (U must be n x k, Lambda length k)")
         if not (np.isfinite(U).all() and np.isfinite(L).all()):
             raise ValueError("factors: non-finite values")
+        if (L < 0.0).any():
+            raise ValueError("factors: Lambda must be >= 0")
     return Xa, np.asfortranarray(Bm), lam, kernel, gamma, U, L, tol, max_iters, kt
 
 
@@ -349,11 +486,31 @@ def nystrom_pcg_solve_batched(
         X, B, lam, kernel, gamma, factors, tol, max_iters, k_tile)
     if dev == "cuda" or _native() is not None:
         mod = _engine._get_cuda_module() if dev == "cuda" else _native()
-        A, it, rel, ci, cr = mod.nystrom_pcg(
+        raw = mod.nystrom_pcg(
             Xa, kernel, gamma, lam, Bm,
-            None if U is None else np.asfortranarray(U), L, tol, max_iters, kt)
+            None if U is None else (np.asfortranarray(U) if dev == "cuda" else U), L, tol, max_iters, kt)
+        if len(raw) == 7:
+            A, it, rel, ci, cr, st, cs = raw
+            status = PcgStatus(int(st))
+            col_status = tuple(PcgStatus(int(x)) for x in cs)
+        else:
+            A, it, rel, ci, cr = raw
+            cr_arr = np.asarray(cr, dtype=np.float64)
+            b_zero = np.all(Bm == 0.0, axis=0)
+            col_status = tuple(
+                PcgStatus.ZERO_RHS if b_zero[j]
+                else (PcgStatus.CONVERGED if cr_arr[j] <= tol else PcgStatus.MAX_ITERS)
+                for j in range(Bm.shape[1])
+            )
+            if any(s == PcgStatus.MAX_ITERS for s in col_status):
+                status = PcgStatus.MAX_ITERS
+            elif all(s == PcgStatus.ZERO_RHS for s in col_status):
+                status = PcgStatus.ZERO_RHS
+            else:
+                status = PcgStatus.CONVERGED
         return BatchedPcgResult(np.asarray(A), int(it), float(rel),
-                                np.asarray(ci, dtype=np.int64), np.asarray(cr, dtype=np.float64))
+                                np.asarray(ci, dtype=np.int64), np.asarray(cr, dtype=np.float64),
+                                status, col_status)
     return _np_pcg_batched(Xa, kernel, gamma, lam, np.array(Bm), U, L, tol, max_iters, kt)
 
 
@@ -368,22 +525,31 @@ def nystrom_pcg_solve(
         raise ValueError("b must be 1-D (use nystrom_pcg_solve_batched for multiple RHS)")
     r = nystrom_pcg_solve_batched(X, bv[:, None], lam, kernel=kernel, gamma=gamma, factors=factors,
                                   tol=tol, max_iters=max_iters, k_tile=k_tile, device=device)
-    return PcgResult(r.alpha[:, 0].copy(), r.iters, r.rel_residual)
+    return PcgResult(r.alpha[:, 0].copy(), r.iters, r.rel_residual, r.status)
 
 
 def implicit_kernel_predict(
     X_test, X_train, alpha, *, kernel: KernelName = "rbf", gamma: float = 0.05,
     k_tile: int = 1024, device: Literal["cpu", "cuda"] = "cpu",
+    compute_dtype: Literal["float64", "float32"] = "float64",
 ) -> np.ndarray:
     """Yhat = K(X_test, X_train) @ alpha. Strict: alpha must have exactly X_train.shape[0] rows."""
     dev = _resolve_device(device)
+    compute_dtype, np_dtype = _compute_dtype_name(compute_dtype, dev)
     kernel, gamma = _check_kernel(kernel, gamma)
     kt = _check_k_tile(k_tile)
-    Xt = _as_features(X_test, "X_test")
-    Xr = _as_features(X_train, "X_train")
+    feature_dtype = np_dtype if dev == "cuda" else np.float64
+    Xt = _as_features(X_test, "X_test", dtype=feature_dtype)
+    Xr = _as_features(X_train, "X_train", dtype=feature_dtype)
+    if dev == "cuda" and (Xt.ndim != 2 or Xt.shape[0] < 1 or Xt.shape[1] < 1):
+        raise ValueError("X_test must be a non-empty 2-D array")
+    if dev == "cuda" and (Xr.ndim != 2 or Xr.shape[0] < 1 or Xr.shape[1] < 1):
+        raise ValueError("X_train must be a non-empty 2-D array")
+    if dev == "cuda" and (not np.isfinite(Xt).all() or not np.isfinite(Xr).all()):
+        raise ValueError("features: non-finite values")
     if Xt.shape[1] != Xr.shape[1]:
         raise ValueError("X_test and X_train must have the same number of features")
-    a = np.asarray(alpha, dtype=np.float64)
+    a = np.asarray(alpha, dtype=np_dtype if dev == "cuda" else np.float64)
     vec = a.ndim == 1
     a2 = a[:, None] if vec else a
     if a2.ndim != 2 or a2.shape[0] != Xr.shape[0]:
@@ -392,7 +558,7 @@ def implicit_kernel_predict(
         raise ValueError("alpha: non-finite values")
     if dev == "cuda":
         Y = np.asarray(_engine._get_cuda_module().kernel_predict(Xt, Xr, kernel, gamma,
-                                                                 np.asfortranarray(a2), kt))
+            np.asfortranarray(a2), kt, compute_dtype=compute_dtype))
     elif _native() is not None:
         Y = np.asarray(_native().kernel_predict(Xt, Xr, kernel, gamma, np.asfortranarray(a2), kt))
     else:

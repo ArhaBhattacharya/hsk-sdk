@@ -379,15 +379,15 @@ def test_sketch_svd_result_diagnostics_invalidation_and_pickle_roundtrips():
     np.testing.assert_allclose(rfs_rt.singular_values(), rfs.singular_values(), rtol=1e-12)
 
 
-def test_ergonomics_estimate_sketch_bytes_recommend_topk_and_cuda_guard():
+def test_ergonomics_estimate_sketch_bytes_recommend_topk_and_cuda_guard(monkeypatch):
     sk = hsk.StreamingSketch(200, 150, rank=10, oversample=6, core_factor=4.0, c_factor=8.0, seed=999)
     assert isinstance(sk.p, hsk.SketchParams)
 
     expected = sk.memory_bytes()
     assert hsk.estimate_sketch_bytes(**sk.p.as_dict()) == expected
-    assert hsk.estimate_sketch_bytes(**sk.p.as_dict(), blob=True) == expected + 88
+    assert hsk.estimate_sketch_bytes(**sk.p.as_dict(), blob=True) == expected + 96
     assert hsk.estimate_sketch_bytes(params=sk.p) == expected
-    assert hsk.estimate_sketch_bytes(params=sk.p, blob=True) == expected + 88
+    assert hsk.estimate_sketch_bytes(params=sk.p, blob=True) == expected + 96
     with pytest.raises(ValueError):
         hsk.estimate_sketch_bytes(200, 150, 10, seed=-1)
 
@@ -427,12 +427,151 @@ def test_ergonomics_estimate_sketch_bytes_recommend_topk_and_cuda_guard():
         np.testing.assert_array_equal(top_items[idx_u], ref_order)
         np.testing.assert_allclose(top_scores[idx_u], full_scores[idx_u, ref_order], rtol=1e-12)
 
-    # device="cuda" scaffolding raises RuntimeError with install instructions until M3
-    for call in (
-        lambda: hsk.StreamingSketch(20, 20, rank=4, device="cuda"),
-        lambda: hsk.RollingFactorStream(20, 20, rank=4, window=2, device="cuda"),
-        lambda: hsk.rsvd_certified(np.eye(20), rank=4, device="cuda"),
-        lambda: hsk.adaptive_rsvd(np.eye(20), rel_tol=0.1, max_rank=4, device="cuda"),
-    ):
-        with pytest.raises(RuntimeError, match="hsk_cuda"):
-            call()
+    # Exercise the missing-extension guard even on CUDA-enabled installations.
+    def _missing_cuda():
+        raise RuntimeError("The optional hsk_cuda extension is not installed.")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_eng, "_get_cuda_module", _missing_cuda)
+        for call in (
+            lambda: hsk.StreamingSketch(20, 20, rank=4, device="cuda"),
+            lambda: hsk.RollingFactorStream(20, 20, rank=4, window=2, device="cuda"),
+            lambda: hsk.rsvd_certified(np.eye(20), rank=4, device="cuda"),
+            lambda: hsk.adaptive_rsvd(np.eye(20), rel_tol=0.1, max_rank=4, device="cuda"),
+        ):
+            with pytest.raises(RuntimeError, match="hsk_cuda"):
+                call()
+
+
+def test_hsk_test_matrix_parity_across_input_types():
+    """test_matrix='hsk' produces identical singular values across dense, CSR, chunks, and LinearOperator."""
+    rng = np.random.default_rng(321)
+    m, n = 120, 80
+    A_csr = sp.random(m, n, density=0.12, format="csr", random_state=rng, dtype=np.float64)
+    A_dense = A_csr.toarray()
+    chunks = [A_dense[:40], A_dense[40:80], A_dense[80:]]
+    linop = spla.aslinearoperator(A_dense)
+
+    res_dense = hsk.rsvd_certified(
+        A_dense, rank=6, oversample=6, power_iters=2, test_matrix="hsk", c_factor=8.0, seed=19
+    )
+    res_csr = hsk.rsvd_certified(
+        A_csr, rank=6, oversample=6, power_iters=2, test_matrix="hsk", c_factor=8.0, seed=19
+    )
+    res_chunks = hsk.rsvd_certified(
+        chunks, rank=6, oversample=6, power_iters=2, test_matrix="hsk", c_factor=8.0, seed=19
+    )
+    res_linop = hsk.rsvd_certified(
+        linop, rank=6, oversample=6, power_iters=2, test_matrix="hsk", c_factor=8.0, seed=19
+    )
+    np.testing.assert_allclose(res_csr.S, res_dense.S, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(res_chunks.S, res_dense.S, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(res_linop.S, res_dense.S, rtol=1e-3, atol=1e-3)
+
+
+def test_native_and_numpy_estimator_parity(monkeypatch):
+    """C++ native spectral/residual estimators match pure-NumPy reference (dense & CSR, left & right)."""
+    rng = np.random.default_rng(707)
+    m, n, k = 100, 70, 5
+    A_dense = _make_spectrum_matrix(m, n, np.geomspace(15.0, 0.05, 25), seed=41)
+    A_csr = sp.random(m, n, density=0.15, format="csr", random_state=rng, dtype=np.float64)
+
+    res_d = hsk.rsvd_certified(A_dense, rank=k, oversample=6, power_iters=2, seed=7)
+    res_s = hsk.rsvd_certified(A_csr, rank=k, oversample=6, power_iters=2, seed=7)
+
+    # Compare current backend against explicit pure-NumPy fallback
+    for mat, res in ((A_dense, res_d), (A_csr, res_s)):
+        sn_cur = hsk.spectral_norm_estimate(mat, iters=12, seed=3)
+        rn_l_cur = hsk.residual_norm_estimate(mat, res.U, r=10, seed=7, right=False)
+        rn_r_cur = hsk.residual_norm_estimate(mat, res.V, r=10, seed=7, right=True)
+        rs_l_cur = hsk.residual_spectral_estimate(mat, res.U, iters=15, seed=11, right=False)
+        rs_r_cur = hsk.residual_spectral_estimate(mat, res.V, iters=15, seed=11, right=True)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(_eng, "_native", None)
+            sn_np = hsk.spectral_norm_estimate(mat, iters=12, seed=3)
+            rn_l_np = hsk.residual_norm_estimate(mat, res.U, r=10, seed=7, right=False)
+            rn_r_np = hsk.residual_norm_estimate(mat, res.V, r=10, seed=7, right=True)
+            rs_l_np = hsk.residual_spectral_estimate(mat, res.U, iters=15, seed=11, right=False)
+            rs_r_np = hsk.residual_spectral_estimate(mat, res.V, iters=15, seed=11, right=True)
+
+        np.testing.assert_allclose(sn_cur, sn_np, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(rn_l_cur, rn_l_np, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(rn_r_cur, rn_r_np, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(rs_l_cur, rs_l_np, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(rs_r_cur, rs_r_np, rtol=1e-11, atol=1e-11)
+
+
+def test_rsvd_certified_cuda_unsupported_kwargs_raise(monkeypatch):
+    """rsvd_certified(..., device='cuda') rejects unsupported kwargs with ValueError."""
+    monkeypatch.setattr(_eng, "_get_cuda_module", lambda: object())
+    A = np.eye(16)
+    sk = hsk.StreamingSketch(16, 16, rank=4, seed=1)
+    with pytest.raises(ValueError, match="init_sketch"):
+        hsk.rsvd_certified(A, rank=4, device="cuda", init_sketch=sk)
+    with pytest.raises(ValueError, match="test_matrix"):
+        hsk.rsvd_certified(A, rank=4, device="cuda", test_matrix="hsk")
+    with pytest.raises(ValueError, match="test_matrix"):
+        hsk.rsvd_certified(A, rank=4, device="cuda", test_matrix="rademacher", c_factor=16.0)
+    # Column means are accepted by CUDA dispatch and handed to its implicit-centering path.
+    calls = []
+    col_mean = np.arange(16, dtype=np.float64) / 10.0
+    A_before = A.copy()
+
+    class _Cuda:
+        def pipelined_block_krylov_stream(self, m, n, tile_rows, fill, *args):
+            calls.append((fill(0, 0, m), fill(0, 0, m)))
+            return np.eye(m, 2), np.ones(2), np.eye(n, 2)
+
+    monkeypatch.setattr(_eng, "_get_cuda_module", lambda: _Cuda())
+    result = hsk.rsvd_certified(A, rank=2, oversample=0, device="cuda", col_mean=col_mean)
+    assert result.S.shape == (2,)
+    np.testing.assert_array_equal(A, A_before)
+    np.testing.assert_array_equal(calls[0][0], A_before - col_mean[None, :])
+    np.testing.assert_array_equal(calls[0][1], calls[0][0])
+
+
+def test_rsvd_certified_cuda_csr_dispatch_does_not_densify(monkeypatch):
+    scipy = pytest.importorskip("scipy.sparse")
+    A = scipy.csr_matrix(np.arange(30, dtype=np.float64).reshape(6, 5))
+    monkeypatch.setattr(scipy.csr_matrix, "toarray",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("toarray called")))
+    captured = {}
+
+    class _Cuda:
+        def pipelined_block_krylov_csr(self, m, n, indptr, indices, values, rank,
+                                       oversample, power_iters, method, seed, compute_u,
+                                       tile_rows, col_mean):
+            captured.update(m=m, n=n, indptr=indptr, indices=indices, values=values,
+                            col_mean=col_mean, tile_rows=tile_rows)
+            return np.eye(m, 2), np.ones(2), np.eye(n, 2)
+
+    monkeypatch.setattr(_eng, "_get_cuda_module", lambda: _Cuda())
+    mu = A.mean(axis=0).A1
+    result = hsk.rsvd_certified(A, rank=2, oversample=0, device="cuda", col_mean=mu)
+    assert result.S.shape == (2,)
+    assert captured["m"] == 6 and captured["n"] == 5
+    assert captured["col_mean"] is mu
+
+
+def test_rolling_factor_stream_rebuild_o17_single_update_coo(monkeypatch):
+    """O17: RollingFactorStream.rebuild() concatenates retained window into one update_coo call."""
+    rng = np.random.default_rng(19)
+    rfs = hsk.RollingFactorStream(40, 30, rank=4, window=5, seed=7)
+    for _ in range(5):
+        rfs.push(rng.integers(0, 40, size=25), rng.integers(0, 30, size=25), rng.standard_normal(25))
+    yt_before = rfs.sketch.yt.copy()
+    w_before = rfs.sketch.w.copy()
+
+    calls = []
+    orig_update_coo = rfs.sketch.update_coo
+
+    def _spy(I, J, V, scale=1.0):
+        calls.append(len(I))
+        return orig_update_coo(I, J, V, scale=scale)
+
+    monkeypatch.setattr(rfs.sketch, "update_coo", _spy)
+    rfs.rebuild()
+    assert calls == [125]
+    np.testing.assert_allclose(rfs.sketch.yt, yt_before, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(rfs.sketch.w, w_before, rtol=1e-12, atol=1e-12)

@@ -12,3 +12,14 @@ __pycache__/
 .idea/
 cmake-build-*/
 desktop.ini
+
+# Local plans, generated analysis, and experiments
+experiments/
+.aider*
+V0_2_1_PLAN.md
+V0_3_0_PLAN.md
+ROADMAP_1.md
+.agents/
+V0_2_0_OPTIMIZATION_PLAN/
+graphify-out/
+temp/

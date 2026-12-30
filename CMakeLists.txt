@@ -1,8 +1,8 @@
 # hsk: CountSketch+SRHT streaming low-rank engine & certified Block Krylov solvers.
 #
 #   hsk::sdk               header-only C++17 SDK  (native/hybrid_sketch.hpp, needs Eigen >= 3.3)
-#   hsk_native             pybind11 Python module (native/bindings.cpp)
-#   hsk_cuda               optional CUDA extension (native/cuda_bindings.cu, -DHSK_BUILD_CUDA=ON)
+#   hsk_native             nanobind Python module (native/bindings.cpp)
+#   hsk_cuda               optional CUDA extension (split host/CUDA module, -DHSK_BUILD_CUDA=ON)
 #   hsk_duckdb_extension   standalone DuckDB 2.0.x LTS extension via Stable C Extension API v1
 #                          (native/hsk_duckdb_extension.cpp, -DHSK_BUILD_DUCKDB_EXTENSION=ON)
 #
@@ -19,7 +19,7 @@
 #
 # Eigen is taken from -DHSK_EIGEN_INCLUDE_DIR=<dir>, else find_package(Eigen3), else fetched
 # (set -DHSK_FETCH_EIGEN=OFF to forbid network access).
-cmake_minimum_required(VERSION 3.15)
+cmake_minimum_required(VERSION 3.18)
 
 set(TARGET_NAME hsk)
 project(${TARGET_NAME} LANGUAGES CXX)
@@ -65,9 +65,24 @@ message(STATUS "hsk: Eigen include dirs: ${HSK_EIGEN_INCLUDE_DIRS}")
 set(HSK_NATIVE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/native")
 
 # Flags shared by every hsk consumer. -fopenmp-simd enables '#pragma omp simd' (vectorized hot
-# loops) without linking an OpenMP runtime or creating threads.
-set(HSK_DEFINITIONS HSK_OMP_SIMD=1)
-set(HSK_SIMD_FLAG "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-fopenmp-simd>")
+# loops) without linking an OpenMP runtime or creating threads. Never pass -ffast-math or -fopenmp.
+set(_HSK_GNU_LIKE "$<OR:$<CXX_COMPILER_ID:GNU,AppleClang>,$<AND:$<CXX_COMPILER_ID:Clang>,$<NOT:$<STREQUAL:${CMAKE_CXX_COMPILER_FRONTEND_VARIANT},MSVC>>>>")
+set(_HSK_CLANG_CL "$<AND:$<CXX_COMPILER_ID:Clang>,$<STREQUAL:${CMAKE_CXX_COMPILER_FRONTEND_VARIANT},MSVC>>")
+set(HSK_DEFINITIONS
+  HSK_OMP_SIMD=1
+  "$<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>"
+  "$<${_HSK_CLANG_CL}:_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH>"
+)
+set(HSK_SIMD_FLAGS
+  "$<${_HSK_GNU_LIKE}:-fopenmp-simd>"
+  "$<${_HSK_CLANG_CL}:/clang:-fopenmp-simd>"
+)
+set(HSK_SAFE_FP_FLAGS
+  "$<${_HSK_GNU_LIKE}:-fno-trapping-math>"
+  "$<${_HSK_GNU_LIKE}:-fno-math-errno>"
+  "$<${_HSK_CLANG_CL}:/clang:-fno-trapping-math>"
+  "$<${_HSK_CLANG_CL}:/clang:-fno-math-errno>"
+)
 
 # ---------------------------------------------------------------------------------------
 # Header-only SDK
@@ -78,10 +93,11 @@ target_include_directories(hsk_sdk INTERFACE "$<BUILD_INTERFACE:${HSK_NATIVE_DIR
 target_include_directories(hsk_sdk SYSTEM INTERFACE ${HSK_EIGEN_INCLUDE_DIRS})
 target_compile_features(hsk_sdk INTERFACE cxx_std_17)
 target_compile_definitions(hsk_sdk INTERFACE ${HSK_DEFINITIONS})
-target_compile_options(hsk_sdk INTERFACE ${HSK_SIMD_FLAG})
+target_compile_options(hsk_sdk INTERFACE ${HSK_SIMD_FLAGS})
 
 if(NOT HSK_BUILD_PYTHON)
   install(FILES "${HSK_NATIVE_DIR}/hybrid_sketch.hpp" "${HSK_NATIVE_DIR}/nystrom_cpu.hpp"
+                "${HSK_NATIVE_DIR}/thread_pool.hpp" "${HSK_NATIVE_DIR}/hsk_result.h"
           DESTINATION include/hsk)
 endif()
 
@@ -89,23 +105,34 @@ endif()
 # Python module (scikit-build-core / cibuildwheel). Driven by pyproject.toml.
 # ---------------------------------------------------------------------------------------
 if(HSK_BUILD_PYTHON)
-  find_package(pybind11 CONFIG REQUIRED)
-  pybind11_add_module(hsk_native MODULE "${HSK_NATIVE_DIR}/bindings.cpp")
-  target_link_libraries(hsk_native PRIVATE hsk::sdk)
+  find_package(Python 3.11 COMPONENTS Interpreter Development.Module REQUIRED)
+  find_package(Threads REQUIRED)
+  execute_process(
+    COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    OUTPUT_VARIABLE nanobind_ROOT
+    RESULT_VARIABLE _HSK_NB_RC)
+  if(NOT _HSK_NB_RC EQUAL 0 OR NOT nanobind_ROOT)
+    message(FATAL_ERROR "Failed to locate nanobind CMake directory via '${Python_EXECUTABLE} -m nanobind --cmake_dir'")
+  endif()
+  find_package(nanobind CONFIG REQUIRED)
+  # Guard nanobind-static against MSVC STL version skew when compiling with clang-cl.
+  add_compile_definitions("$<${_HSK_CLANG_CL}:_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH>")
+  # NOMINSIZE is mandatory so Eigen compiles at full -O3 / /O2 (not -Os).
+  nanobind_add_module(hsk_native NB_STATIC NOMINSIZE "${HSK_NATIVE_DIR}/bindings.cpp")
+  target_link_libraries(hsk_native PRIVATE hsk::sdk Threads::Threads)
   target_compile_definitions(hsk_native PRIVATE EIGEN_MPL2_ONLY)
+  target_compile_options(hsk_native PRIVATE ${HSK_SAFE_FP_FLAGS})
   install(TARGETS hsk_native LIBRARY DESTINATION hsk RUNTIME DESTINATION hsk)
 endif()
 
 # ---------------------------------------------------------------------------------------
-# Optional CUDA extension `hsk_cuda` (native/cuda_bindings.cu + native/hsk_cuda.cuh).
+# Optional CUDA extension `hsk_cuda` (native/cuda_bindings.cpp + native/hsk_cuda_kernels.cu).
 # OFF by default: CPU builds, ci.yml and release wheels are unaffected.
 #   CMAKE_ARGS="-DHSK_BUILD_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75" pip install .
 # ---------------------------------------------------------------------------------------
 option(HSK_BUILD_CUDA "Build optional CUDA extension" OFF)
 if(HSK_BUILD_CUDA)
-  if(NOT HSK_BUILD_PYTHON)
-    message(FATAL_ERROR "HSK_BUILD_CUDA=ON requires HSK_BUILD_PYTHON=ON")
-  endif()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES 75)
   endif()
@@ -113,11 +140,21 @@ if(HSK_BUILD_CUDA)
   set(CMAKE_CUDA_STANDARD 17)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   find_package(CUDAToolkit REQUIRED)
-  pybind11_add_module(hsk_cuda MODULE "${HSK_NATIVE_DIR}/cuda_bindings.cu")
+  if(NOT nanobind_FOUND)
+    find_package(Python 3.11 COMPONENTS Interpreter Development.Module REQUIRED)
+    execute_process(
+      COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      OUTPUT_VARIABLE nanobind_ROOT)
+    find_package(nanobind CONFIG REQUIRED)
+  endif()
+  nanobind_add_module(hsk_cuda NB_STATIC NOMINSIZE NB_DOMAIN hsk_cuda
+    "${HSK_NATIVE_DIR}/cuda_bindings.cpp"
+    "${HSK_NATIVE_DIR}/hsk_cuda_kernels.cu")
   target_include_directories(hsk_cuda PRIVATE "${HSK_NATIVE_DIR}")
   target_include_directories(hsk_cuda SYSTEM PRIVATE ${HSK_EIGEN_INCLUDE_DIRS})
   target_compile_definitions(hsk_cuda PRIVATE EIGEN_MPL2_ONLY)
-  target_link_libraries(hsk_cuda PRIVATE CUDA::cudart CUDA::cublas CUDA::cusolver)
+  target_link_libraries(hsk_cuda PRIVATE CUDA::cudart CUDA::cublas CUDA::cusolver CUDA::cusparse)
   install(TARGETS hsk_cuda LIBRARY DESTINATION hsk RUNTIME DESTINATION hsk)
 endif()
 
@@ -130,6 +167,13 @@ if(HSK_BUILD_TESTS)
   target_link_libraries(test_hybrid_sketch PRIVATE hsk::sdk)
   target_compile_definitions(test_hybrid_sketch PRIVATE EIGEN_MPL2_ONLY)
   add_test(NAME test_hybrid_sketch COMMAND test_hybrid_sketch)
+  add_executable(test_nystrom_cpu "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp/test_nystrom_cpu.cpp")
+  target_link_libraries(test_nystrom_cpu PRIVATE hsk::sdk)
+  target_compile_definitions(test_nystrom_cpu PRIVATE EIGEN_MPL2_ONLY)
+  add_test(NAME test_nystrom_cpu COMMAND test_nystrom_cpu)
+  foreach(_HSK_TEST IN ITEMS test_hybrid_sketch test_nystrom_cpu)
+    target_compile_options(${_HSK_TEST} PRIVATE ${HSK_SAFE_FP_FLAGS})
+  endforeach()
 endif()
 
 # ---------------------------------------------------------------------------------------
@@ -188,8 +232,9 @@ if(HSK_BUILD_DUCKDB_EXTENSION)
     EIGEN_MPL2_ONLY)
 
   target_compile_options(hsk_duckdb_extension PRIVATE
-    "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-fvisibility=hidden>"
-    "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-fvisibility-inlines-hidden>")
+    ${HSK_SAFE_FP_FLAGS}
+    "$<$<AND:$<NOT:$<BOOL:${WIN32}>>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>>:-fvisibility=hidden>"
+    "$<$<AND:$<NOT:$<BOOL:${WIN32}>>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>>:-fvisibility-inlines-hidden>")
 
   set_target_properties(hsk_duckdb_extension PROPERTIES
     CXX_STANDARD 17
@@ -207,7 +252,7 @@ if(HSK_BUILD_DUCKDB_EXTENSION)
             -n hsk
             -p "${_HSK_DDB_PLATFORM}"
             -dv v1.2.0
-            -ev v0.2.0
+            -ev v0.3.0
             --abi-type C_STRUCT
             -o "${HSK_DUCKDB_EXTENSION_OUTPUT}"
     BYPRODUCTS "${HSK_DUCKDB_EXTENSION_OUTPUT}"

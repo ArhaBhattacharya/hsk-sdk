@@ -1,0 +1,246 @@
+#include "nystrom_cpu.hpp"
+#include <future>
+#include <iostream>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+
+using namespace hsk;
+using Row = detail::RowMatXd;
+static void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
+template <class Fn> static void invalid(Fn&& fn) {
+  bool caught = false;
+  try { fn(); } catch (const std::invalid_argument&) { caught = true; }
+  require(caught, "expected invalid_argument");
+}
+static Row data(Index n, Index d, std::uint64_t seed) {
+  Row X(n, d);
+  detail::fill_gaussian_splitmix64(X.data(), static_cast<std::size_t>(X.size()), seed);
+  return X;
+}
+int main(int argc, char** argv) {
+  try {
+    // Raw Gaussian output supports a bitwise Python / compiler-flag comparison without
+    // adding a public binding or touching the shared generator / wire implementation.
+    if (argc > 1 && std::string(argv[1]) == "--gaussian") {
+      VectorXd g(4097);
+      detail::fill_gaussian_splitmix64(g.data(), g.size(), 42);
+      std::cout.write(reinterpret_cast<const char*>(g.data()), g.size() * sizeof(double));
+      return 0;
+    }
+    set_num_threads(4);
+    {
+      Row X = data(1024, 16, 81);
+      for (Index i = 0; i < X.rows(); ++i) X.row(i).normalize();
+      MatrixXd I = MatrixXd::Identity(1024, 1024), K(1024, 1024);
+      for (double scale : {std::ldexp(1., -73), 1e200}) {
+        Row S = X * scale;
+        implicit_kernel_matmul(KernelType::Cosine, S.data(), 1024, S.data(), 1024, 16, 0., I, K);
+        require((K.diagonal().array() - 1.).abs().maxCoeff() < 1e-13, "cosine diagonal");
+        require((K - X * X.transpose()).cwiseAbs().maxCoeff() < 1e-13, "cosine scale invariance");
+        NystromConfig cfg; cfg.kernel = KernelType::Cosine; cfg.rank = 24;
+        auto f = implicit_nystrom_fit(S.data(), 1024, 16, cfg);
+        VectorXd b = X * VectorXd::Ones(16), alpha(1024);
+        auto r = nystrom_pcg_solve(KernelType::Cosine, S.data(), 1024, 16, 0., .1, b, alpha, &f, 1e-12);
+        require(r.iters > 0 && r.rel_residual < 1e-10, "tiny cosine PCG");
+        require((K * alpha + .1 * alpha - b).norm() / b.norm() < 1e-10, "cosine true residual");
+      }
+    }
+    {
+      Row Z = data(512, 2, 82), X(512, 4);
+      Eigen::Matrix2d M; M << 1, 2, -1, 3;
+      X.leftCols(2) = Z; X.rightCols(2) = Z * M;
+      for (KernelType kernel : {KernelType::Linear, KernelType::Cosine}) {
+        // Both kernels use the factored A * (A^T * p) path at these dimensions.
+        Row A = X;
+        if (kernel == KernelType::Cosine) A = detail::unit_rows(X.data(), 512, 4);
+        NystromConfig cfg; cfg.kernel = kernel; cfg.rank = 64;
+        auto f = implicit_nystrom_fit(X.data(), 512, 4, cfg);
+        VectorXd b = A * VectorXd::Ones(4), alpha(512);
+        auto r = nystrom_pcg_solve(kernel, X.data(), 512, 4, 0., 0., b, alpha, &f, 1e-12);
+        require(r.iters > 0 && alpha.norm() > 0 && r.rel_residual < 1e-10, "rank-two lam=0");
+        require((A * (A.transpose() * alpha) - b).norm() / b.norm() < 1e-10, "rank-two residual");
+
+        const VectorXd fitted_lambda = f.Lambda;
+        const double max_lambda = fitted_lambda.maxCoeff();
+        std::vector<Index> active;
+        b.setZero();
+        for (Index i = 0; i < f.k; ++i) {
+          if (fitted_lambda(i) > 1e-10 * max_lambda) {
+            active.push_back(i);
+            b += f.U.col(i);
+          }
+        }
+        require(active.size() == 2, "rank-two active count");
+        // Keep the raw spectrum, and also cover exact zeros and noise above the
+        // identity-fallback threshold. Do not hide the filtering bug by zeroing tails.
+        for (int tail_case : {0, 1, 2}) {
+          f.Lambda = fitted_lambda;
+          if (tail_case != 0) {
+            for (Index i = 0; i < f.k; ++i)
+              if (fitted_lambda(i) <= 1e-10 * max_lambda)
+                f.Lambda(i) = tail_case == 1 ? 0. : 1e-13 * max_lambda;
+          }
+          for (double lam : {0., 1e-15 * max_lambda}) {
+            // Fitted U has O(shift_eps) error outside range(A): asking for 1e-12
+            // can make singular CG chase that irreducible residual and diverge.
+            r = nystrom_pcg_solve(kernel, X.data(), 512, 4, 0., lam, b, alpha, &f, 1e-10, 8);
+            const double true_rel = (A * (A.transpose() * alpha) + lam * alpha - b).norm() / b.norm();
+            if (!(r.iters > 0 && alpha.norm() > 0 && r.rel_residual <= 1e-10 && true_rel <= 1e-10)) {
+              std::ostringstream message;
+              message << std::setprecision(17) << "active range RHS: iters=" << r.iters
+                      << ", rel_residual=" << r.rel_residual << ", active_count=" << active.size()
+                      << ", Lambda top-5=[" << f.Lambda.head(5).transpose() << "]"
+                      << ", true_rel_residual=" << true_rel << ", kernel=" << static_cast<int>(kernel)
+                      << ", lam=" << lam << ", tail_case=" << tail_case;
+              throw std::runtime_error(message.str());
+            }
+          }
+        }
+        // U includes nullspace columns: this RHS is inconsistent at lambda=0.
+        b = f.U * VectorXd::Ones(f.k);
+        r = nystrom_pcg_solve(kernel, X.data(), 512, 4, 0., 0., b, alpha, &f, 1e-10, 8);
+        require(r.iters > 0 && alpha.norm() > 0 && r.rel_residual > 1e-10, "inconsistent RHS");
+        require((A * (A.transpose() * alpha) - b).norm() / b.norm() > 1e-10, "inconsistent true residual");
+      }
+    }
+    {
+      Row X = Row::Constant(256, 4, 1e160);
+      NystromConfig cfg;
+      invalid([&] { implicit_nystrom_fit(X.data(), 256, 4, cfg); });
+      cfg.kernel = KernelType::Linear;
+      invalid([&] { implicit_nystrom_fit(X.data(), 256, 4, cfg); });
+      cfg.power_iters = 1;
+      invalid([&] { implicit_nystrom_fit(X.data(), 256, 4, cfg); });
+    }
+    {
+      Row X = data(64, 6, 86);
+      MatrixXd K = X * X.transpose();
+      Eigen::SelfAdjointEigenSolver<MatrixXd> eig(K);
+      NystromFactors f; f.n = 64; f.k = 64;
+      f.U = eig.eigenvectors(); f.Lambda = eig.eigenvalues().cwiseMax(0.);
+      VectorXd b = VectorXd::Ones(64), a(64), a2(64);
+      auto r = nystrom_pcg_solve(KernelType::Linear, X.data(), 64, 6, 0., .5, b, a, &f, 1e-11);
+      f.U = f.U.rowwise().reverse().eval(); f.Lambda.reverseInPlace();
+      auto s = nystrom_pcg_solve(KernelType::Linear, X.data(), 64, 6, 0., .5, b, a2, &f, 1e-11);
+      require(r.iters == s.iters && (a - a2).cwiseAbs().maxCoeff() < 1e-12, "factor order");
+      f.Lambda(0) = -1.;
+      invalid([&] { nystrom_pcg_solve(KernelType::Linear, X.data(), 64, 6, 0., .5, b, a, &f); });
+      f.k = 0; f.U.resize(63, 0); f.Lambda.resize(0);
+      invalid([&] { nystrom_pcg_solve(KernelType::Linear, X.data(), 64, 6, 0., .5, b, a, &f); });
+      f.U.resize(64, 0);
+      r = nystrom_pcg_solve(KernelType::Linear, X.data(), 64, 6, 0., .5, b, a, &f);
+      require(r.rel_residual < 1e-8, "identity for empty factors");
+    }
+    {
+      Row X = data(1100, 9, 87);
+      MatrixXd Om = data(1100, 3, 9), a(1100, 3), b(1100, 3), c(1100, 3);
+      set_num_threads(1);
+      implicit_kernel_matmul(KernelType::RBF, X.data(), 1100, X.data(), 1100, 9, .2, Om, a);
+      set_num_threads(4);
+      implicit_kernel_matmul(KernelType::RBF, X.data(), 1100, X.data(), 1100, 9, .2, Om, b);
+      implicit_kernel_matmul(KernelType::RBF, X.data(), 1100, X.data(), 1100, 9, .2, Om, c, 2048);
+      require((b.array() == c.array()).all(), "fixed thread determinism / large tile cap");
+      require((a - b).cwiseAbs().maxCoeff() < 1e-12, "one/four thread parity");
+      // Concurrent submissions, nesting, propagation, and recovery after a worker exception.
+      auto job = [&] { MatrixXd out(1100, 3); implicit_kernel_matmul(KernelType::RBF,
+          X.data(), 1100, X.data(), 1100, 9, .2, Om, out); return out; };
+      auto one = std::async(std::launch::async, job), two = std::async(std::launch::async, job);
+      require((one.get() - two.get()).norm() == 0., "concurrent pool calls");
+      invalid([&] { detail::parallel_for(8, [](int i) {
+        if (i == 3) throw std::invalid_argument("worker exception");
+      }); });
+      std::atomic<int> count{0};
+      detail::parallel_for(8, [&](int) { detail::parallel_for(2, [&](int) { ++count; }); });
+      require(count == 16, "nested pool / exception recovery");
+      invalid([] { set_num_threads(0); });
+      set_num_threads(1);
+    }
+    // F5 PcgStatus checks: Converged, MaxIters, ZeroRhs, Breakdown, and multi-RHS precedence.
+    {
+      const Index n = 64, d = 4;
+      Row X = data(n, d, 901);
+      NystromConfig cfg;
+      cfg.kernel = KernelType::RBF;
+      cfg.gamma = 0.25;
+      cfg.rank = 16;
+      auto fac = implicit_nystrom_fit(X.data(), n, d, cfg);
+
+      // 1. Converged
+      VectorXd b = VectorXd::Ones(n), alpha(n);
+      auto r_conv = nystrom_pcg_solve(KernelType::RBF, X.data(), n, d, 0.25, 0.1, b, alpha, &fac, 1e-10, 200);
+      require(r_conv.status == PcgStatus::Converged, "F5 single Converged status");
+      require(r_conv.col_status.size() == 1 && r_conv.col_status[0] == PcgStatus::Converged,
+              "F5 single Converged col_status");
+
+      // 2. MaxIters (unpreconditioned, max_iters = 1, tight tol)
+      auto r_max = nystrom_pcg_solve(KernelType::RBF, X.data(), n, d, 0.25, 1e-4, b, alpha, nullptr, 1e-14, 1);
+      require(r_max.status == PcgStatus::MaxIters, "F5 single MaxIters status");
+      require(r_max.col_status.size() == 1 && r_max.col_status[0] == PcgStatus::MaxIters,
+              "F5 single MaxIters col_status");
+
+      // 3. ZeroRhs (single and batched all-zero)
+      VectorXd b_zero = VectorXd::Zero(n);
+      auto r_zero = nystrom_pcg_solve(KernelType::RBF, X.data(), n, d, 0.25, 0.1, b_zero, alpha, &fac, 1e-10, 50);
+      require(r_zero.status == PcgStatus::ZeroRhs && r_zero.iters == 0 && alpha.norm() == 0.0,
+              "F5 single ZeroRhs status");
+      require(r_zero.col_status.size() == 1 && r_zero.col_status[0] == PcgStatus::ZeroRhs,
+              "F5 single ZeroRhs col_status");
+
+      MatrixXd B_all_zero = MatrixXd::Zero(n, 3), A_all_zero(n, 3);
+      auto r_all_zero = nystrom_pcg_solve_batched(
+          KernelType::RBF, X.data(), n, d, 0.25, 0.1, B_all_zero, A_all_zero, &fac, 1e-10, 50);
+      require(r_all_zero.status == PcgStatus::ZeroRhs && r_all_zero.col_status.size() == 3,
+              "F5 batched all ZeroRhs status");
+      for (std::size_t j = 0; j < 3; ++j)
+        require(r_all_zero.col_status[j] == PcgStatus::ZeroRhs, "F5 batched ZeroRhs col_status");
+
+      // 4. Breakdown (zero Linear kernel with lambda = 0 -> pAp == 0 on first iteration)
+      Row X_zero = Row::Zero(n, d);
+      auto r_brk = nystrom_pcg_solve(KernelType::Linear, X_zero.data(), n, d, 0.0, 0.0, b, alpha, nullptr, 1e-10, 20);
+      require(r_brk.status == PcgStatus::Breakdown, "F5 single Breakdown status");
+      require(r_brk.col_status.size() == 1 && r_brk.col_status[0] == PcgStatus::Breakdown,
+              "F5 single Breakdown col_status");
+
+      // 5. Batched aggregate precedence:
+      //    a) Converged + ZeroRhs -> Converged
+      MatrixXd B_cz(n, 2), A_cz(n, 2);
+      B_cz.col(0) = b;
+      B_cz.col(1).setZero();
+      auto r_cz = nystrom_pcg_solve_batched(
+          KernelType::RBF, X.data(), n, d, 0.25, 0.1, B_cz, A_cz, &fac, 1e-10, 200);
+      require(r_cz.status == PcgStatus::Converged &&
+              r_cz.col_status[0] == PcgStatus::Converged &&
+              r_cz.col_status[1] == PcgStatus::ZeroRhs,
+              "F5 batched Converged + ZeroRhs precedence");
+
+      //    b) ZeroRhs + MaxIters -> MaxIters
+      auto r_zm = nystrom_pcg_solve_batched(
+          KernelType::RBF, X.data(), n, d, 0.25, 1e-4, B_cz, A_cz, nullptr, 1e-14, 1);
+      require(r_zm.status == PcgStatus::MaxIters &&
+              r_zm.col_status[0] == PcgStatus::MaxIters &&
+              r_zm.col_status[1] == PcgStatus::ZeroRhs,
+              "F5 batched MaxIters + ZeroRhs precedence");
+
+      //    c) Converged + ZeroRhs + Breakdown -> Breakdown
+      //       Rank-2 linear kernel with an exact zero row at lambda = 0:
+      //       col 0 in range(A) -> Converged, col 1 = 0 -> ZeroRhs, col 2 = e_{n-1} in exact null(A) -> Breakdown.
+      Row X_r2 = data(n, 2, 902);
+      X_r2.row(n - 1).setZero();
+      MatrixXd B_mix(n, 3), A_mix(n, 3);
+      B_mix.col(0) = X_r2 * Eigen::Vector2d(1.5, -0.7);
+      B_mix.col(1).setZero();
+      B_mix.col(2).setZero();
+      B_mix(n - 1, 2) = 1.0;
+      auto r_mix = nystrom_pcg_solve_batched(
+          KernelType::Linear, X_r2.data(), n, 2, 0.0, 0.0, B_mix, A_mix, nullptr, 1e-10, 20);
+      require(r_mix.status == PcgStatus::Breakdown &&
+              r_mix.col_status[0] == PcgStatus::Converged &&
+              r_mix.col_status[1] == PcgStatus::ZeroRhs &&
+              r_mix.col_status[2] == PcgStatus::Breakdown,
+              "F5 batched Converged + ZeroRhs + Breakdown precedence");
+    }
+    std::cout << "Nystrom adversarial, factor validation, concurrency and determinism checks passed\n";
+    return 0;
+  } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+}

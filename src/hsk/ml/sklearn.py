@@ -90,11 +90,80 @@ def _as_contig_f64_no_copy(X) -> np.ndarray:
 
 def _row_col_sums(X, is_sp: bool) -> tuple[np.ndarray, np.ndarray]:
     if is_sp:
-        cs = np.asarray(X.sum(axis=0), dtype=np.float64).ravel()
-        rs = np.asarray(X.sum(axis=1), dtype=np.float64).ravel()
+        X_csr = X if getattr(X, "format", None) == "csr" else X.tocsr()
+        m, n = int(X_csr.shape[0]), int(X_csr.shape[1])
+        indptr = X_csr.indptr
+        if m == 0 or n == 0 or X_csr.data.size == 0:
+            return np.zeros(m, dtype=np.float64), np.zeros(n, dtype=np.float64)
+        nnz_end = int(indptr[-1])
+        if nnz_end == 0:
+            return np.zeros(m, dtype=np.float64), np.zeros(n, dtype=np.float64)
+        data = np.asarray(X_csr.data[:nnz_end], dtype=np.float64)
+        indices = X_csr.indices[:nnz_end]
+        cs = np.bincount(indices, weights=data, minlength=n)
+        nonempty = np.diff(indptr) > 0
+        rs = np.zeros(m, dtype=np.float64)
+        if np.any(nonempty):
+            starts = indptr[:-1][nonempty]
+            rs[nonempty] = np.add.reduceat(data, starts)
         return rs, cs
     arr = np.asarray(X, dtype=np.float64)
     return arr.sum(axis=1, dtype=np.float64), arr.sum(axis=0, dtype=np.float64)
+
+
+def _sparse_col_sum_and_sum_sq(X, n: int) -> tuple[np.ndarray, np.ndarray]:
+    X_csr = X if getattr(X, "format", None) == "csr" else X.tocsr()
+    if not X_csr.has_canonical_format:
+        X_csr = X_csr.copy()
+        X_csr.sum_duplicates()
+    if X_csr.data.size == 0:
+        return np.zeros(n, dtype=np.float64), np.zeros(n, dtype=np.float64)
+    d = np.asarray(X_csr.data, dtype=np.float64)
+    ix = X_csr.indices
+    cs = np.bincount(ix, weights=d, minlength=n)
+    cs_sq = np.bincount(ix, weights=d * d, minlength=n)
+    return cs, cs_sq
+
+
+def _update_dense_row_runs(
+    sketch,
+    mat: np.ndarray,
+    row_ids: np.ndarray,
+    scale: float,
+    *,
+    is_sorted: bool = False,
+) -> None:
+    bm = int(mat.shape[0])
+    if bm == 0:
+        return
+    if bm == 1:
+        sketch.update_dense_block(mat, row_offset=int(row_ids[0]), col_offset=0, scale=scale)
+        return
+    r0 = int(row_ids[0])
+    if np.array_equal(row_ids, np.arange(r0, r0 + bm, dtype=row_ids.dtype)):
+        sketch.update_dense_block(mat, row_offset=r0, col_offset=0, scale=scale)
+        return
+    if is_sorted or not np.any(np.diff(row_ids) < 0):
+        r_sorted = row_ids
+        mat_sorted = mat
+    else:
+        order = np.argsort(row_ids, kind="mergesort")
+        r_sorted = row_ids[order]
+        mat_sorted = mat[order]
+    breaks = np.flatnonzero(np.diff(r_sorted) != 1) + 1
+    if breaks.size == 0:
+        sketch.update_dense_block(mat_sorted, row_offset=int(r_sorted[0]), col_offset=0, scale=scale)
+        return
+    prev = 0
+    for brk in breaks:
+        b = int(brk)
+        sketch.update_dense_block(
+            mat_sorted[prev:b], row_offset=int(r_sorted[prev]), col_offset=0, scale=scale
+        )
+        prev = b
+    sketch.update_dense_block(
+        mat_sorted[prev:], row_offset=int(r_sorted[prev]), col_offset=0, scale=scale
+    )
 
 
 def _fold_rows_splitmix64(
@@ -136,29 +205,32 @@ def _update_sketch_dense_or_sparse(
             sketch.update_dense_block(arr, row_offset=0, col_offset=0, scale=scale)
         return
 
-    if bm == 0:
-        return
-    # Fast contiguous slice check -> single zero-copy dense block call
-    r0 = int(row_ids[0])
-    if bm == 1 or np.array_equal(row_ids, np.arange(r0, r0 + bm, dtype=row_ids.dtype)):
-        sketch.update_dense_block(arr, row_offset=r0, col_offset=0, scale=scale)
-        return
-
-    for i in range(bm):
-        sketch.update_dense_block(arr[i : i + 1], row_offset=int(row_ids[i]), col_offset=0, scale=scale)
+    _update_dense_row_runs(sketch, arr, row_ids, scale=scale)
 
 
 def _update_folded_sketch(
-    sketch, X, is_sp: bool, row_ids: np.ndarray, row_buckets: int, seed: int, scale: float
+    sketch,
+    X,
+    is_sp: bool,
+    row_ids: np.ndarray,
+    row_buckets: int,
+    seed: int,
+    scale: float,
+    fold_cache: dict | None = None,
 ) -> None:
     buckets, signs = _fold_rows_splitmix64(row_ids, row_buckets, seed)
     if is_sp:
-        coo = X.tocoo()
-        if coo.nnz == 0:
+        X_csr = X if getattr(X, "format", None) == "csr" else X.tocsr()
+        indptr = X_csr.indptr
+        nnz_end = int(indptr[-1])
+        if nnz_end == 0 or X_csr.data.size == 0:
             return
-        r_b = buckets[coo.row]
-        v_s = np.asarray(coo.data, dtype=np.float64) * signs[coo.row]
-        sketch.update_coo(r_b, coo.col, v_s, scale=scale)
+        nnz_per_row = np.diff(indptr)
+        r_b = np.repeat(buckets, nnz_per_row)
+        data_view = X_csr.data if X_csr.data.size == nnz_end else X_csr.data[:nnz_end]
+        indices_view = X_csr.indices if X_csr.indices.size == nnz_end else X_csr.indices[:nnz_end]
+        v_s = np.asarray(data_view, dtype=np.float64) * np.repeat(signs, nnz_per_row)
+        sketch.update_coo(r_b, indices_view, v_s, scale=scale)
         return
 
     arr = np.asarray(X, dtype=np.float64)
@@ -167,25 +239,31 @@ def _update_folded_sketch(
         return
     uniq_b, inv = np.unique(buckets, return_inverse=True)
     if uniq_b.size == bm:
-        scaled = arr * signs[:, None]
-        if bm > row_buckets // 2:
-            buf = np.zeros((row_buckets, n), dtype=np.float64)
-            buf[uniq_b] = scaled
-            sketch.update_dense(buf, scale=scale)
-        else:
-            for idx in range(bm):
-                sketch.update_dense_block(scaled[idx : idx + 1], row_offset=int(uniq_b[idx]), col_offset=0, scale=scale)
-        return
-
-    agg = np.zeros((uniq_b.size, n), dtype=np.float64)
-    np.add.at(agg, inv, arr * signs[:, None])
+        agg = arr * signs[:, None]
+    else:
+        P = sp.csr_matrix(
+            (signs, (inv, np.arange(bm, dtype=np.int64))),
+            shape=(uniq_b.size, bm),
+        )
+        agg = P @ arr
     if uniq_b.size > row_buckets // 2:
-        buf = np.zeros((row_buckets, n), dtype=np.float64)
-        buf[uniq_b] = agg
+        if fold_cache is not None:
+            buf = fold_cache.get("buf")
+            if buf is None or buf.shape != (row_buckets, n) or buf.dtype != np.float64:
+                buf = np.zeros((row_buckets, n), dtype=np.float64)
+                fold_cache["buf"] = buf
+            else:
+                prev_rows = fold_cache.get("prev_uniq_b")
+                if prev_rows is not None and prev_rows.size:
+                    buf[prev_rows] = 0.0
+            fold_cache["prev_uniq_b"] = uniq_b
+            buf[uniq_b] = agg
+        else:
+            buf = np.zeros((row_buckets, n), dtype=np.float64)
+            buf[uniq_b] = agg
         sketch.update_dense(buf, scale=scale)
     else:
-        for idx in range(uniq_b.size):
-            sketch.update_dense_block(agg[idx : idx + 1], row_offset=int(uniq_b[idx]), col_offset=0, scale=scale)
+        _update_dense_row_runs(sketch, agg, uniq_b, scale=scale, is_sorted=True)
 
 
 class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
@@ -205,51 +283,48 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         c_factor: float = 8.0,
         n_rows: int | None = None,
     ):
-        self.n_components = int(n_components)
+        self.n_components = n_components
         self.mode = mode
-        self.oversample = int(oversample)
-        self.power_iters = int(power_iters)
-        self.row_buckets = None if row_buckets is None else int(row_buckets)
-        self.seed = int(seed)
+        self.oversample = oversample
+        self.power_iters = power_iters
+        self.row_buckets = row_buckets
+        self.seed = seed
         self.device = device
-        self.core_factor = float(core_factor)
-        self.c_factor = float(c_factor)
-        self.n_rows = None if n_rows is None else int(n_rows)
+        self.core_factor = core_factor
+        self.c_factor = c_factor
+        self.n_rows = n_rows
 
-        if self.n_components < 1:
+    def _validate_params(self) -> dict:
+        n_components = int(self.n_components)
+        oversample = int(self.oversample)
+        power_iters = int(self.power_iters)
+        seed = int(self.seed)
+        core_factor = float(self.core_factor)
+        c_factor = float(self.c_factor)
+        row_buckets = None if self.row_buckets is None else int(self.row_buckets)
+        n_rows = None if self.n_rows is None else int(self.n_rows)
+        if n_components < 1:
             raise ValueError("n_components must be >= 1")
         if self.mode not in ("certified", "streaming"):
             raise ValueError(f"mode must be 'certified' or 'streaming', got {self.mode!r}")
-        if self.row_buckets is not None:
-            min_buckets = max(4096, 8 * (self.n_components ** 2))
-            if self.row_buckets < min_buckets:
+        if row_buckets is not None:
+            min_buckets = max(4096, 8 * (n_components ** 2))
+            if row_buckets < min_buckets:
                 raise ValueError(
-                    f"row_buckets={self.row_buckets} must be >= max(4096, 8 * n_components**2) = {min_buckets}"
+                    f"row_buckets={row_buckets} must be >= max(4096, 8 * n_components**2) = {min_buckets}"
                 )
-
-        self._reset_fit_state()
-
-    def _validate_params(self):
-        self.n_components = int(self.n_components)
-        self.oversample = int(self.oversample)
-        self.power_iters = int(self.power_iters)
-        self.seed = int(self.seed)
-        self.core_factor = float(self.core_factor)
-        self.c_factor = float(self.c_factor)
-        if self.row_buckets is not None:
-            self.row_buckets = int(self.row_buckets)
-        if self.n_rows is not None:
-            self.n_rows = int(self.n_rows)
-        if self.n_components < 1:
-            raise ValueError("n_components must be >= 1")
-        if self.mode not in ("certified", "streaming"):
-            raise ValueError(f"mode must be 'certified' or 'streaming', got {self.mode!r}")
-        if self.row_buckets is not None:
-            min_buckets = max(4096, 8 * (self.n_components ** 2))
-            if self.row_buckets < min_buckets:
-                raise ValueError(
-                    f"row_buckets={self.row_buckets} must be >= max(4096, 8 * n_components**2) = {min_buckets}"
-                )
+        return {
+            "n_components": n_components,
+            "mode": self.mode,
+            "oversample": oversample,
+            "power_iters": power_iters,
+            "row_buckets": row_buckets,
+            "seed": seed,
+            "device": self.device,
+            "core_factor": core_factor,
+            "c_factor": c_factor,
+            "n_rows": n_rows,
+        }
 
     def _reset_fit_state(self):
         self.sketch_: StreamingSketch | None = None
@@ -261,17 +336,18 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         self._singular_values: np.ndarray | None = None
         self._explained_variance: np.ndarray | None = None
         self._explained_variance_ratio: np.ndarray | None = None
+        self._fold_cache: dict = {}
         self._dirty: bool = False
         self._fitted: bool = False
 
     def _ensure_finalized(self):
-        if not self._fitted:
+        if not getattr(self, "_fitted", False):
             raise NotFittedError(f"This {type(self).__name__} instance is not fitted yet.")
         if not self._dirty:
             return
         if self.sketch_ is None:
             raise RuntimeError("No sketch state available to finalize")
-        k_req = min(self.n_components, self.sketch_.p.rank, self.sketch_.p.l)
+        k_req = min(int(self.n_components), self.sketch_.p.rank, self.sketch_.p.l)
         _, S, V = self.sketch_.finalize(k_req)
         self._singular_values = S
         self._components = V.T
@@ -290,7 +366,7 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
 
     @property
     def components_(self) -> np.ndarray:
-        if not self._fitted:
+        if not getattr(self, "_fitted", False):
             raise AttributeError("components_ is not available before fit()")
         self._ensure_finalized()
         assert self._components is not None
@@ -298,7 +374,7 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
 
     @property
     def singular_values_(self) -> np.ndarray:
-        if not self._fitted:
+        if not getattr(self, "_fitted", False):
             raise AttributeError("singular_values_ is not available before fit()")
         self._ensure_finalized()
         assert self._singular_values is not None
@@ -306,7 +382,7 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
 
     @property
     def explained_variance_(self) -> np.ndarray:
-        if not self._fitted:
+        if not getattr(self, "_fitted", False):
             raise AttributeError("explained_variance_ is not available before fit()")
         self._ensure_finalized()
         assert self._explained_variance is not None
@@ -314,13 +390,14 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
 
     @property
     def explained_variance_ratio_(self) -> np.ndarray:
-        if not self._fitted:
+        if not getattr(self, "_fitted", False):
             raise AttributeError("explained_variance_ratio_ is not available before fit()")
         self._ensure_finalized()
         assert self._explained_variance_ratio is not None
         return self._explained_variance_ratio
 
     def _hydrate_from_sketch(self, sketch) -> "HSKTruncatedSVD":
+        self._reset_fit_state()
         self.sketch_ = sketch
         self.n_features_in_ = sketch.p.n
         self.n_samples_seen_ = sketch.p.m
@@ -332,31 +409,32 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         return self
 
     def fit(self, X, y=None):
-        self._validate_params()
+        p = self._validate_params()
         m, n, is_sp = _validate_2d_input(X, "HSKTruncatedSVD.fit")
         self._reset_fit_state()
 
-        if self.mode == "certified":
+        if p["mode"] == "certified":
             # Reuse a single C-contiguous float64 view for both the SVD and the total-variance
             # pass; for an already C-contiguous float64 ndarray this is copy-free (rsvd_certified
             # likewise consumes dense float64 arrays without re-copying).
             X_op = X if is_sp else _as_contig_f64_no_copy(X)
             U, S, V, _ = rsvd_certified(
                 X_op,
-                rank=self.n_components,
-                oversample=self.oversample,
-                power_iters=self.power_iters,
-                c_factor=self.c_factor,
-                seed=self.seed,
+                rank=p["n_components"],
+                oversample=p["oversample"],
+                power_iters=p["power_iters"],
+                c_factor=p["c_factor"],
+                seed=p["seed"],
                 compute_u=True,
-                device=self.device,
+                device=p["device"],
             )
             assert U is not None
             X_trans = U * S[None, :]
             exp_var = np.var(X_trans, axis=0)
             if is_sp:
-                mean = np.asarray(X.mean(axis=0), dtype=np.float64).ravel()
-                mean_sq = np.asarray(X.multiply(X).mean(axis=0), dtype=np.float64).ravel()
+                cs, cs_sq = _sparse_col_sum_and_sum_sq(X, n)
+                mean = cs / float(m)
+                mean_sq = cs_sq / float(m)
                 total_var = float(np.maximum(0.0, mean_sq - mean ** 2).sum())
             else:
                 total_var = float(np.var(X_op, axis=0).sum())
@@ -371,20 +449,22 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
             return self
 
         # Explicit streaming mode
-        m_sk = self.row_buckets if self.row_buckets is not None else m
+        m_sk = p["row_buckets"] if p["row_buckets"] is not None else m
         sk = StreamingSketch(
             m_sk,
             n,
-            self.n_components,
-            oversample=self.oversample,
-            core_factor=self.core_factor,
-            c_factor=self.c_factor,
-            seed=self.seed,
-            device=self.device,
+            p["n_components"],
+            oversample=p["oversample"],
+            core_factor=p["core_factor"],
+            c_factor=p["c_factor"],
+            seed=p["seed"],
+            device=p["device"],
         )
-        if self.row_buckets is not None:
+        if p["row_buckets"] is not None:
             rids = np.arange(m, dtype=np.int64)
-            _update_folded_sketch(sk, X, is_sp, rids, self.row_buckets, self.seed, scale=1.0)
+            _update_folded_sketch(
+                sk, X, is_sp, rids, p["row_buckets"], p["seed"], scale=1.0, fold_cache=self._fold_cache
+            )
         else:
             _update_sketch_dense_or_sparse(sk, X, is_sp, None, scale=1.0)
 
@@ -392,8 +472,7 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         self.n_features_in_ = n
         self.n_samples_seen_ = m
         if is_sp:
-            self._col_sum = np.asarray(X.sum(axis=0), dtype=np.float64).ravel()
-            self._col_sum_sq = np.asarray(X.multiply(X).sum(axis=0), dtype=np.float64).ravel()
+            self._col_sum, self._col_sum_sq = _sparse_col_sum_and_sum_sq(X, n)
         else:
             arr64 = np.asarray(X, dtype=np.float64)
             self._col_sum = arr64.sum(axis=0)
@@ -404,15 +483,16 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         return self
 
     def partial_fit(self, X, row_ids=None, y=None):
-        self._validate_params()
+        p = self._validate_params()
         bm, n, is_sp = _validate_2d_input(X, "HSKTruncatedSVD.partial_fit")
-        if self.sketch_ is None:
-            if self._fitted:
+        if getattr(self, "sketch_", None) is None:
+            if getattr(self, "_fitted", False):
                 raise RuntimeError("Cannot partial_fit after certified fit; re-initialize with mode='streaming'")
-            if self.row_buckets is not None:
-                m_sk = self.row_buckets
-            elif self.n_rows is not None:
-                m_sk = self.n_rows
+            self._reset_fit_state()
+            if p["row_buckets"] is not None:
+                m_sk = p["row_buckets"]
+            elif p["n_rows"] is not None:
+                m_sk = p["n_rows"]
             elif row_ids is not None:
                 rids_tmp = _as_index_array(row_ids, "row_ids")
                 m_sk = max(bm, int(rids_tmp.max()) + 1) if rids_tmp.size else bm
@@ -421,12 +501,12 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
             self.sketch_ = StreamingSketch(
                 m_sk,
                 n,
-                self.n_components,
-                oversample=self.oversample,
-                core_factor=self.core_factor,
-                c_factor=self.c_factor,
-                seed=self.seed,
-                device=self.device,
+                p["n_components"],
+                oversample=p["oversample"],
+                core_factor=p["core_factor"],
+                c_factor=p["c_factor"],
+                seed=p["seed"],
+                device=p["device"],
             )
             self.n_features_in_ = n
             self._col_sum = np.zeros(n, dtype=np.float64)
@@ -443,8 +523,19 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         else:
             rids = np.arange(self.n_samples_seen_, self.n_samples_seen_ + bm, dtype=np.int64)
 
-        if self.row_buckets is not None:
-            _update_folded_sketch(self.sketch_, X, is_sp, rids, self.row_buckets, self.seed, scale=1.0)
+        if p["row_buckets"] is not None:
+            if not hasattr(self, "_fold_cache"):
+                self._fold_cache = {}
+            _update_folded_sketch(
+                self.sketch_,
+                X,
+                is_sp,
+                rids,
+                p["row_buckets"],
+                p["seed"],
+                scale=1.0,
+                fold_cache=self._fold_cache,
+            )
         else:
             if rids.size and rids.max() >= self.sketch_.p.m:
                 raise IndexError(
@@ -456,8 +547,9 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         self.n_samples_seen_ += bm
         if self._col_sum is not None and self._col_sum_sq is not None:
             if is_sp:
-                self._col_sum += np.asarray(X.sum(axis=0), dtype=np.float64).ravel()
-                self._col_sum_sq += np.asarray(X.multiply(X).sum(axis=0), dtype=np.float64).ravel()
+                cs, cs_sq = _sparse_col_sum_and_sum_sq(X, n)
+                self._col_sum += cs
+                self._col_sum_sq += cs_sq
             else:
                 arr64 = np.asarray(X, dtype=np.float64)
                 self._col_sum += arr64.sum(axis=0)
@@ -467,8 +559,9 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         return self
 
     def unlearn(self, X, row_ids=None):
-        if self.sketch_ is None:
+        if getattr(self, "sketch_", None) is None:
             raise RuntimeError("unlearn requires a streaming sketch (mode='streaming' or partial_fit)")
+        p = self._validate_params()
         bm, n, is_sp = _validate_2d_input(X, "HSKTruncatedSVD.unlearn")
         if n != self.n_features_in_:
             raise ValueError(f"X has {n} features, expected {self.n_features_in_}")
@@ -482,8 +575,19 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         else:
             rids = np.arange(bm, dtype=np.int64)
 
-        if self.row_buckets is not None:
-            _update_folded_sketch(self.sketch_, X, is_sp, rids, self.row_buckets, self.seed, scale=-1.0)
+        if p["row_buckets"] is not None:
+            if not hasattr(self, "_fold_cache"):
+                self._fold_cache = {}
+            _update_folded_sketch(
+                self.sketch_,
+                X,
+                is_sp,
+                rids,
+                p["row_buckets"],
+                p["seed"],
+                scale=-1.0,
+                fold_cache=self._fold_cache,
+            )
         else:
             if rids.size and rids.max() >= self.sketch_.p.m:
                 raise IndexError("row_ids outside [0, m)")
@@ -492,10 +596,9 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         self.n_samples_seen_ = max(0, self.n_samples_seen_ - bm)
         if self._col_sum is not None and self._col_sum_sq is not None:
             if is_sp:
-                self._col_sum -= np.asarray(X.sum(axis=0), dtype=np.float64).ravel()
-                self._col_sum_sq = np.maximum(
-                    0.0, self._col_sum_sq - np.asarray(X.multiply(X).sum(axis=0), dtype=np.float64).ravel()
-                )
+                cs, cs_sq = _sparse_col_sum_and_sum_sq(X, n)
+                self._col_sum -= cs
+                self._col_sum_sq = np.maximum(0.0, self._col_sum_sq - cs_sq)
             else:
                 arr64 = np.asarray(X, dtype=np.float64)
                 self._col_sum -= arr64.sum(axis=0)
@@ -506,7 +609,7 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
     def merge(self, other: "HSKTruncatedSVD") -> "HSKTruncatedSVD":
         if not isinstance(other, HSKTruncatedSVD):
             raise TypeError("other must be an HSKTruncatedSVD instance")
-        if self.sketch_ is None or other.sketch_ is None:
+        if getattr(self, "sketch_", None) is None or getattr(other, "sketch_", None) is None:
             raise RuntimeError("Both estimators must hold streaming sketches to merge")
         self.sketch_.merge(other.sketch_)
         self.n_samples_seen_ += other.n_samples_seen_
@@ -540,10 +643,13 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         return arr @ self._components
 
     def __getstate__(self):
-        return self.__dict__.copy()
+        state = self.__dict__.copy()
+        state.pop("_fold_cache", None)
+        return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        self._fold_cache = {}
 
 
 class HSKPCA(TransformerMixin, BaseEstimator):
@@ -565,24 +671,48 @@ class HSKPCA(TransformerMixin, BaseEstimator):
         c_factor: float = 8.0,
         n_rows: int | None = None,
     ):
-        self.n_components = int(n_components)
-        self.center = bool(center)
-        self.user_bias = bool(user_bias)
-        self.item_bias = bool(item_bias)
+        self.n_components = n_components
+        self.center = center
+        self.user_bias = user_bias
+        self.item_bias = item_bias
         self.mode = mode
-        self.oversample = int(oversample)
-        self.power_iters = int(power_iters)
-        self.seed = int(seed)
+        self.oversample = oversample
+        self.power_iters = power_iters
+        self.seed = seed
         self.device = device
-        self.core_factor = float(core_factor)
-        self.c_factor = float(c_factor)
-        self.n_rows = None if n_rows is None else int(n_rows)
+        self.core_factor = core_factor
+        self.c_factor = c_factor
+        self.n_rows = n_rows
 
-        if self.n_components < 1:
+    def _validate_params(self) -> dict:
+        n_components = int(self.n_components)
+        center = bool(self.center)
+        user_bias = bool(self.user_bias)
+        item_bias = bool(self.item_bias)
+        oversample = int(self.oversample)
+        power_iters = int(self.power_iters)
+        seed = int(self.seed)
+        core_factor = float(self.core_factor)
+        c_factor = float(self.c_factor)
+        n_rows = None if self.n_rows is None else int(self.n_rows)
+        if n_components < 1:
             raise ValueError("n_components must be >= 1")
         if self.mode not in ("certified", "streaming"):
             raise ValueError(f"mode must be 'certified' or 'streaming', got {self.mode!r}")
-        self._reset_fit_state()
+        return {
+            "n_components": n_components,
+            "center": center,
+            "user_bias": user_bias,
+            "item_bias": item_bias,
+            "mode": self.mode,
+            "oversample": oversample,
+            "power_iters": power_iters,
+            "seed": seed,
+            "device": self.device,
+            "core_factor": core_factor,
+            "c_factor": c_factor,
+            "n_rows": n_rows,
+        }
 
     def _reset_fit_state(self):
         self.raw_sketch_: StreamingSketch | None = None
@@ -600,6 +730,7 @@ class HSKPCA(TransformerMixin, BaseEstimator):
         self._singular_values: np.ndarray | None = None
         self._explained_variance: np.ndarray | None = None
         self._explained_variance_ratio: np.ndarray | None = None
+        self._centering_dirty: bool = False
         self._dirty: bool = False
         self._fitted: bool = False
 
@@ -619,15 +750,19 @@ class HSKPCA(TransformerMixin, BaseEstimator):
             self.item_bias_ = z_n
             return z_n, z_m, active_mask
 
-        mu = (self._col_sum / n_active) if self.center else np.zeros(n, dtype=np.float64)
-        if self.user_bias:
+        center = bool(self.center)
+        user_bias = bool(self.user_bias)
+        item_bias = bool(self.item_bias)
+
+        mu = (self._col_sum / n_active) if center else np.zeros(n, dtype=np.float64)
+        if user_bias:
             mu_sum = float(mu.sum())
             b_u = np.where(active_mask > 0.0, (self._row_sum - mu_sum) / float(n), 0.0)
         else:
             b_u = np.zeros(m, dtype=np.float64)
 
-        if self.item_bias:
-            if self.center:
+        if item_bias:
+            if center:
                 b_i = np.full(n, -float(b_u.sum()) / n_active, dtype=np.float64)
             else:
                 b_i = (self._col_sum - float(b_u.sum())) / n_active
@@ -682,13 +817,16 @@ class HSKPCA(TransformerMixin, BaseEstimator):
         self.sketch_.set_state(yt_c, w_c)
 
     def _ensure_finalized(self):
-        if not self._fitted:
+        if not getattr(self, "_fitted", False):
             raise NotFittedError(f"This {type(self).__name__} instance is not fitted yet.")
-        if not self._dirty:
+        if not self._dirty and not getattr(self, "_centering_dirty", False):
             return
+        if getattr(self, "_centering_dirty", False) and self.raw_sketch_ is not None:
+            self._apply_implicit_centering_to_sketch()
+            self._centering_dirty = False
         if self.sketch_ is None:
             raise RuntimeError("No sketch state available to finalize")
-        k_req = min(self.n_components, self.sketch_.p.rank, self.sketch_.p.l)
+        k_req = min(int(self.n_components), self.sketch_.p.rank, self.sketch_.p.l)
         _, S, V = self.sketch_.finalize(k_req)
         self._singular_values = S
         self._components = V.T
@@ -701,7 +839,7 @@ class HSKPCA(TransformerMixin, BaseEstimator):
 
     @property
     def components_(self) -> np.ndarray:
-        if not self._fitted:
+        if not getattr(self, "_fitted", False):
             raise AttributeError("components_ is not available before fit()")
         self._ensure_finalized()
         assert self._components is not None
@@ -709,7 +847,7 @@ class HSKPCA(TransformerMixin, BaseEstimator):
 
     @property
     def singular_values_(self) -> np.ndarray:
-        if not self._fitted:
+        if not getattr(self, "_fitted", False):
             raise AttributeError("singular_values_ is not available before fit()")
         self._ensure_finalized()
         assert self._singular_values is not None
@@ -717,7 +855,7 @@ class HSKPCA(TransformerMixin, BaseEstimator):
 
     @property
     def explained_variance_(self) -> np.ndarray:
-        if not self._fitted:
+        if not getattr(self, "_fitted", False):
             raise AttributeError("explained_variance_ is not available before fit()")
         self._ensure_finalized()
         assert self._explained_variance is not None
@@ -725,13 +863,14 @@ class HSKPCA(TransformerMixin, BaseEstimator):
 
     @property
     def explained_variance_ratio_(self) -> np.ndarray:
-        if not self._fitted:
+        if not getattr(self, "_fitted", False):
             raise AttributeError("explained_variance_ratio_ is not available before fit()")
         self._ensure_finalized()
         assert self._explained_variance_ratio is not None
         return self._explained_variance_ratio
 
     def _hydrate_from_sketch(self, sketch) -> "HSKPCA":
+        self._reset_fit_state()
         self.sketch_ = sketch
         self.raw_sketch_ = None
         self.n_features_in_ = sketch.p.n
@@ -740,11 +879,13 @@ class HSKPCA(TransformerMixin, BaseEstimator):
         self.mean_ = np.zeros(sketch.p.n, dtype=np.float64)
         self.user_bias_ = np.zeros(sketch.p.m, dtype=np.float64)
         self.item_bias_ = np.zeros(sketch.p.n, dtype=np.float64)
+        self._centering_dirty = False
         self._fitted = True
         self._dirty = True
         return self
 
     def fit(self, X, y=None):
+        p = self._validate_params()
         m, n, is_sp = _validate_2d_input(X, "HSKPCA.fit")
         self._reset_fit_state()
         self.n_features_in_ = n
@@ -754,35 +895,28 @@ class HSKPCA(TransformerMixin, BaseEstimator):
         self._col_sum = cs
         self._row_refcount = np.ones(m, dtype=np.int64)
 
-        if self.mode == "certified":
+        if p["mode"] == "certified":
             X_mat = X if (is_sp or isinstance(X, np.ndarray)) else np.asarray(X, dtype=np.float64)
             u1, u2, active_mask = self._compute_biases()
             has_u1 = bool(np.any(u1 != 0.0))
             has_u2 = bool(np.any(u2 != 0.0))
+            col_mean_arg: np.ndarray | None = None
 
-            if self.device == "cuda" and (has_u1 or has_u2):
-                # The CUDA Block-Krylov path only accepts dense, CSR, or row-block chunk
-                # inputs (needs a fused A^T A pass); it cannot consume a lazy mean-centering
-                # LinearOperator. Materialize the centered matrix for dense inputs, and reject
-                # implicit centering of sparse matrices (which would densify a huge matrix).
-                if is_sp:
-                    raise ValueError(
-                        "HSKPCA(mode='certified', device='cuda') does not support implicit "
-                        "mean-centering of sparse matrices (it would require densifying X on "
-                        "the GPU). Use HSKTruncatedSVD(device='cuda') for uncentered sparse "
-                        "SVD, or HSKPCA(device='cpu') for centered sparse PCA."
-                    )
-                # Materialize the exact same centered matrix the LinearOperator applies lazily:
-                #   X - (active_mask outer u1) - (u2 outer ones_n)
-                # so the GPU fused A^T A pass sees a dense, mean-centered matrix.
-                op = np.array(X_mat, dtype=np.float64, order="C", copy=True)
-                if has_u1:
-                    op -= active_mask[:, None] * u1[None, :]
-                if has_u2:
-                    op -= u2[:, None]
-                op = np.ascontiguousarray(op, dtype=np.float64)
+            if p["device"] == "cuda" and has_u1 and not has_u2 and bool(np.all(active_mask == 1.0)):
+                # Certified CUDA accepts column means as an implicit rank-one correction.
+                op = X_mat
+                col_mean_arg = u1
+            elif p["device"] == "cuda" and (has_u1 or has_u2):
+                raise ValueError(
+                    "HSKPCA(mode='certified', device='cuda') supports column-mean centering; "
+                    "row-bias centering is not available on this CUDA path."
+                )
             elif not has_u1 and not has_u2:
                 op = X_mat
+            elif p["device"] == "cpu" and has_u1 and not has_u2 and bool(np.all(active_mask == 1.0)):
+                # Native/fast centered Block Krylov path (zero LinearOperator overhead).
+                op = X_mat
+                col_mean_arg = u1
             else:
                 def _mv(v):
                     v1 = np.asarray(v, dtype=np.float64)
@@ -818,16 +952,18 @@ class HSKPCA(TransformerMixin, BaseEstimator):
                     shape=(m, n), matvec=_mv, rmatvec=_rmv, matmat=_mv, rmatmat=_rmv, dtype=np.float64
                 )
 
-            _, S, V, _ = rsvd_certified(
-                op,
-                rank=self.n_components,
-                oversample=self.oversample,
-                power_iters=self.power_iters,
-                c_factor=self.c_factor,
-                seed=self.seed,
+            rsvd_kwargs = dict(
+                rank=p["n_components"],
+                oversample=p["oversample"],
+                power_iters=p["power_iters"],
+                c_factor=p["c_factor"],
+                seed=p["seed"],
                 compute_u=True,
-                device=self.device,
+                device=p["device"],
             )
+            if col_mean_arg is not None:
+                rsvd_kwargs["col_mean"] = col_mean_arg
+            _, S, V, _ = rsvd_certified(op, **rsvd_kwargs)
             self._components = V.T
             self._singular_values = S
             denom = max(1.0, float(m - 1)) if m > 1 else 1.0
@@ -835,44 +971,48 @@ class HSKPCA(TransformerMixin, BaseEstimator):
             tot = float(self._explained_variance.sum())
             self._explained_variance_ratio = self._explained_variance / tot if tot > 0.0 else np.zeros_like(S)
             self._dirty = False
+            self._centering_dirty = False
             self._fitted = True
             return self
 
         # Streaming mode
         self.raw_sketch_ = StreamingSketch(
-            m, n, self.n_components, oversample=self.oversample,
-            core_factor=self.core_factor, c_factor=self.c_factor, seed=self.seed, device=self.device
+            m, n, p["n_components"], oversample=p["oversample"],
+            core_factor=p["core_factor"], c_factor=p["c_factor"], seed=p["seed"], device=p["device"]
         )
         self.sketch_ = StreamingSketch(
-            m, n, self.n_components, oversample=self.oversample,
-            core_factor=self.core_factor, c_factor=self.c_factor, seed=self.seed, device=self.device
+            m, n, p["n_components"], oversample=p["oversample"],
+            core_factor=p["core_factor"], c_factor=p["c_factor"], seed=p["seed"], device=p["device"]
         )
         _update_sketch_dense_or_sparse(self.raw_sketch_, X, is_sp, None, scale=1.0)
-        self._apply_implicit_centering_to_sketch()
+        self._compute_biases()
+        self._centering_dirty = True
         self._dirty = True
         self._fitted = True
         self._ensure_finalized()
         return self
 
     def partial_fit(self, X, row_ids=None, y=None):
+        p = self._validate_params()
         bm, n, is_sp = _validate_2d_input(X, "HSKPCA.partial_fit")
-        if self.raw_sketch_ is None:
-            if self._fitted:
+        if getattr(self, "raw_sketch_", None) is None:
+            if getattr(self, "_fitted", False):
                 raise RuntimeError("Cannot partial_fit after certified fit; re-initialize with mode='streaming'")
-            if self.n_rows is not None:
-                m_sk = self.n_rows
+            self._reset_fit_state()
+            if p["n_rows"] is not None:
+                m_sk = p["n_rows"]
             elif row_ids is not None:
                 rids_tmp = _as_index_array(row_ids, "row_ids")
                 m_sk = max(bm, int(rids_tmp.max()) + 1) if rids_tmp.size else bm
             else:
                 m_sk = bm
             self.raw_sketch_ = StreamingSketch(
-                m_sk, n, self.n_components, oversample=self.oversample,
-                core_factor=self.core_factor, c_factor=self.c_factor, seed=self.seed, device=self.device
+                m_sk, n, p["n_components"], oversample=p["oversample"],
+                core_factor=p["core_factor"], c_factor=p["c_factor"], seed=p["seed"], device=p["device"]
             )
             self.sketch_ = StreamingSketch(
-                m_sk, n, self.n_components, oversample=self.oversample,
-                core_factor=self.core_factor, c_factor=self.c_factor, seed=self.seed, device=self.device
+                m_sk, n, p["n_components"], oversample=p["oversample"],
+                core_factor=p["core_factor"], c_factor=p["c_factor"], seed=p["seed"], device=p["device"]
             )
             self.n_features_in_ = n
             self._row_sum = np.zeros(m_sk, dtype=np.float64)
@@ -901,13 +1041,14 @@ class HSKPCA(TransformerMixin, BaseEstimator):
         self._col_sum += cs
         np.add.at(self._row_refcount, rids, 1)
         self.n_samples_seen_ = int(np.sum(self._row_refcount > 0))
-        self._apply_implicit_centering_to_sketch()
+        self._compute_biases()
+        self._centering_dirty = True
         self._dirty = True
         self._fitted = True
         return self
 
     def unlearn(self, X, row_ids=None):
-        if self.raw_sketch_ is None or self.sketch_ is None:
+        if getattr(self, "raw_sketch_", None) is None or getattr(self, "sketch_", None) is None:
             raise RuntimeError("HSKPCA.unlearn() requires streaming state (mode='streaming' or partial_fit)")
         bm, n, is_sp = _validate_2d_input(X, "HSKPCA.unlearn")
         if n != self.n_features_in_:
@@ -932,14 +1073,15 @@ class HSKPCA(TransformerMixin, BaseEstimator):
         np.add.at(self._row_refcount, rids, -1)
         np.maximum(self._row_refcount, 0, out=self._row_refcount)
         self.n_samples_seen_ = int(np.sum(self._row_refcount > 0))
-        self._apply_implicit_centering_to_sketch()
+        self._compute_biases()
+        self._centering_dirty = True
         self._dirty = True
         return self
 
     def merge(self, other: "HSKPCA") -> "HSKPCA":
         if not isinstance(other, HSKPCA):
             raise TypeError("other must be an HSKPCA instance")
-        if self.raw_sketch_ is None or other.raw_sketch_ is None:
+        if getattr(self, "raw_sketch_", None) is None or getattr(other, "raw_sketch_", None) is None:
             raise RuntimeError("Both HSKPCA estimators must hold streaming state to merge")
         self.raw_sketch_.merge(other.raw_sketch_)
         assert self._row_sum is not None and other._row_sum is not None
@@ -949,7 +1091,8 @@ class HSKPCA(TransformerMixin, BaseEstimator):
         self._col_sum = self._col_sum + other._col_sum
         self._row_refcount = self._row_refcount + other._row_refcount
         self.n_samples_seen_ = int(np.sum(self._row_refcount > 0))
-        self._apply_implicit_centering_to_sketch()
+        self._compute_biases()
+        self._centering_dirty = True
         self._dirty = True
         return self
 
@@ -1048,91 +1191,171 @@ class HSKDriftDetector(BaseEstimator):
         min_history: int = 3,
         device: Literal["cpu", "cuda"] = "cpu",
     ):
-        self.m = int(m)
-        self.n = int(n)
-        self.rank = int(rank)
-        self.window = int(window)
-        self.z_threshold = float(z_threshold)
-        self.oversample = int(oversample)
-        self.core_factor = float(core_factor)
-        self.c_factor = float(c_factor)
-        self.seed = int(seed)
+        self.m = m
+        self.n = n
+        self.rank = rank
+        self.window = window
+        self.z_threshold = z_threshold
+        self.oversample = oversample
+        self.core_factor = core_factor
+        self.c_factor = c_factor
+        self.seed = seed
         self.score_rank = score_rank
-        self.refresh_every = int(refresh_every)
-        self.rebuild_every = int(rebuild_every)
-        self.min_history = max(2, int(min_history))
+        self.refresh_every = refresh_every
+        self.rebuild_every = rebuild_every
+        self.min_history = min_history
         self.device = device
 
-        if not math.isfinite(self.z_threshold) or self.z_threshold <= 0.0:
+    def _validate_params(self) -> dict:
+        m = int(self.m)
+        n = int(self.n)
+        rank = int(self.rank)
+        window = int(self.window)
+        z_threshold = float(self.z_threshold)
+        oversample = int(self.oversample)
+        core_factor = float(self.core_factor)
+        c_factor = float(self.c_factor)
+        seed = int(self.seed)
+        score_rank = None if self.score_rank is None else int(self.score_rank)
+        refresh_every = int(self.refresh_every)
+        rebuild_every = int(self.rebuild_every)
+        min_history = max(2, int(self.min_history))
+        if m < 1 or n < 1:
+            raise ValueError("m and n must be >= 1")
+        if rank < 1:
+            raise ValueError("rank must be >= 1")
+        if window < 1:
+            raise ValueError("window must be >= 1")
+        if not math.isfinite(z_threshold) or z_threshold <= 0.0:
             raise ValueError("z_threshold must be finite and > 0")
+        return {
+            "m": m,
+            "n": n,
+            "rank": rank,
+            "window": window,
+            "z_threshold": z_threshold,
+            "oversample": oversample,
+            "core_factor": core_factor,
+            "c_factor": c_factor,
+            "seed": seed,
+            "score_rank": score_rank,
+            "refresh_every": refresh_every,
+            "rebuild_every": rebuild_every,
+            "min_history": min_history,
+            "device": self.device,
+        }
 
-        self.stream_ = RollingFactorStream(
-            self.m,
-            self.n,
-            self.rank,
-            self.window,
-            oversample=self.oversample,
-            core_factor=self.core_factor,
-            c_factor=self.c_factor,
-            seed=self.seed,
-            score_rank=self.score_rank,
-            refresh_every=self.refresh_every,
-            rebuild_every=self.rebuild_every,
-            device=self.device,
-        )
-        self._score_history: deque[float] = deque(maxlen=max(self.window, 32))
-        self.last_score_: float = float("nan")
-        self.last_z_score_: float = 0.0
-        self.drift_detected_: bool = False
+    def _ensure_fitted(self) -> None:
+        if not getattr(self, "_fitted", False) or getattr(self, "stream_", None) is None:
+            raise NotFittedError(f"This {type(self).__name__} instance is not fitted yet.")
 
-    def _to_coo(self, batch):
+    def _to_coo(self, batch, m: int | None = None, n: int | None = None):
+        em = self._m if m is None else m
+        en = self._n if n is None else n
         if isinstance(batch, tuple) and len(batch) == 3:
             return batch[0], batch[1], batch[2]
         if _is_scipy_sparse(batch):
-            if batch.shape != (self.m, self.n):
-                raise ValueError(f"Expected shape {(self.m, self.n)}, got {batch.shape}")
+            if batch.shape != (em, en):
+                raise ValueError(f"Expected shape {(em, en)}, got {batch.shape}")
             coo = batch.tocoo()
             return coo.row, coo.col, coo.data
         arr = np.asarray(batch, dtype=np.float64)
-        if arr.ndim != 2 or arr.shape != (self.m, self.n):
-            raise ValueError(f"Expected 2-D array of shape {(self.m, self.n)}")
+        if arr.ndim != 2 or arr.shape != (em, en):
+            raise ValueError(f"Expected 2-D array of shape {(em, en)}")
         rr, cc = np.nonzero(arr)
         return rr, cc, arr[rr, cc]
 
+    @staticmethod
+    def _sanitize_score(score: float) -> float:
+        return score if math.isfinite(score) else 0.0
+
     def _compute_z(self, score: float) -> float:
-        if not math.isfinite(score) or len(self._score_history) < self.min_history:
+        if not math.isfinite(score) or len(self._score_history) < self._min_history:
             return 0.0
         hist = np.asarray(self._score_history, dtype=np.float64)
         mu = float(np.mean(hist))
         sd = max(float(np.std(hist)), 1e-6)
-        return (score - mu) / sd
+        z = (score - mu) / sd
+        return z if math.isfinite(z) else 0.0
 
     def partial_fit(self, X, y=None):
-        r, c, v = self._to_coo(X)
-        score = float(self.stream_.push(r, c, v))
-        z = self._compute_z(score)
+        p = self._validate_params()
+        r, c, v = self._to_coo(X, p["m"], p["n"])
+        if getattr(self, "stream_", None) is None:
+            self.stream_ = RollingFactorStream(
+                p["m"],
+                p["n"],
+                p["rank"],
+                p["window"],
+                oversample=p["oversample"],
+                core_factor=p["core_factor"],
+                c_factor=p["c_factor"],
+                seed=p["seed"],
+                score_rank=p["score_rank"],
+                refresh_every=p["refresh_every"],
+                rebuild_every=p["rebuild_every"],
+                device=p["device"],
+            )
+            self._score_history: deque[float] = deque(maxlen=max(p["window"], 32))
+            self.last_score_: float = 0.0
+            self.last_z_score_: float = 0.0
+            self.drift_detected_: bool = False
+            self._fitted: bool = False
+        self._m = p["m"]
+        self._n = p["n"]
+        self._z_threshold = p["z_threshold"]
+        self._min_history = p["min_history"]
+
+        raw_score = float(self.stream_.push(r, c, v))
+        v_arr = np.asarray(v, dtype=np.float64)
+        has_nonzero = bool(v_arr.size > 0 and np.any(v_arr != 0.0))
+        score = self._sanitize_score(raw_score) if has_nonzero else 0.0
+        z = self._compute_z(raw_score) if has_nonzero else 0.0
         self.last_score_ = score
         self.last_z_score_ = z
-        self.drift_detected_ = bool(z > self.z_threshold)
-        if math.isfinite(score):
-            self._score_history.append(score)
+        self.drift_detected_ = bool(z > self._z_threshold)
+        if has_nonzero and math.isfinite(raw_score):
+            self._score_history.append(raw_score)
+        self._fitted = True
         return self
 
+    def _score_single(self, batch) -> tuple[float, bool]:
+        coo = self._to_coo(batch)
+        raw_score = float(self.stream_.anomaly_score(coo))
+        v_arr = np.asarray(coo[2], dtype=np.float64)
+        has_nonzero = bool(v_arr.size > 0 and np.any(v_arr != 0.0))
+        return raw_score, has_nonzero
+
     def score_samples(self, X=None) -> np.ndarray:
+        self._ensure_fitted()
         if X is None:
-            return np.array([self.last_score_], dtype=np.float64)
+            return np.array([self._sanitize_score(self.last_score_)], dtype=np.float64)
         if isinstance(X, list):
-            return np.array([self.stream_.anomaly_score(self._to_coo(b)) for b in X], dtype=np.float64)
-        return np.array([self.stream_.anomaly_score(self._to_coo(X))], dtype=np.float64)
+            out = []
+            for b in X:
+                raw_score, has_nonzero = self._score_single(b)
+                out.append(self._sanitize_score(raw_score) if has_nonzero else 0.0)
+            return np.array(out, dtype=np.float64)
+        raw_score, has_nonzero = self._score_single(X)
+        return np.array([self._sanitize_score(raw_score) if has_nonzero else 0.0], dtype=np.float64)
 
     def score_z(self, X=None) -> np.ndarray:
+        self._ensure_fitted()
         if X is None:
-            return np.array([self.last_z_score_], dtype=np.float64)
-        scores = self.score_samples(X)
-        return np.array([self._compute_z(float(s)) for s in scores], dtype=np.float64)
+            val = self.last_z_score_ if math.isfinite(self.last_z_score_) else 0.0
+            return np.array([val], dtype=np.float64)
+        if isinstance(X, list):
+            out = []
+            for b in X:
+                raw_score, has_nonzero = self._score_single(b)
+                out.append(self._compute_z(raw_score) if has_nonzero else 0.0)
+            return np.array(out, dtype=np.float64)
+        raw_score, has_nonzero = self._score_single(X)
+        return np.array([self._compute_z(raw_score) if has_nonzero else 0.0], dtype=np.float64)
 
     def predict(self, X=None) -> np.ndarray:
+        self._ensure_fitted()
         if X is None:
-            return np.array([self.drift_detected_], dtype=bool)
+            return np.array([bool(self.drift_detected_)], dtype=bool)
         zs = self.score_z(X)
-        return zs > self.z_threshold
+        return zs > self._z_threshold

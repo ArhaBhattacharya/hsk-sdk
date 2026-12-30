@@ -1,22 +1,22 @@
-# pyproject.toml : offline-capable wheel build for the hsk Python SDK (scikit-build-core + pybind11).
+# pyproject.toml : offline-capable wheel build for the hsk Python SDK (scikit-build-core + nanobind).
 #
 # Wheel layout: hsk/__init__.py, hsk/engine.py, hsk/nystrom.py, hsk/ml/*, hsk/py.typed, hsk/hsk_native.*
 # Pure-Python files come from `src/hsk` via `wheel.packages = ["src/hsk"]`, while CMake compiles and
 # installs `hsk_native` directly into `hsk/`.
 #
 # Fully offline build (no network at any step):
-#   1. Pre-install: pip install scikit-build-core pybind11 numpy scipy   (from a local wheelhouse)
+#   1. Pre-install: pip install scikit-build-core nanobind numpy scipy   (from a local wheelhouse)
 #   2. Eigen 3.4 sources on disk, either installed system-wide (find_package finds it) or passed in:
 #        CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=/path/to/eigen" \
 #          pip wheel . --no-build-isolation --no-deps -w dist/
 #      HSK_FETCH_EIGEN=OFF below makes CMake fail instead of downloading.
 [build-system]
-requires = ["scikit-build-core>=0.10", "pybind11>=2.12"]
+requires = ["scikit-build-core>=0.10", "nanobind>=3.1"]
 build-backend = "scikit_build_core.build"
 
 [project]
 name = "hsk-sdk"
-version = "0.2.0"
+version = "0.3.0"
 description = "Streaming, mergeable, zero-copy low-rank sketches (CountSketch + SRHT) with a native Eigen core"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -48,7 +48,7 @@ ml = ["scikit-learn>=1.2", "torch>=2.1", "pyarrow>=14.0"]
 
 [tool.scikit-build]
 minimum-version = "0.10"
-cmake.version = ">=3.15"
+cmake.version = ">=3.18"
 cmake.build-type = "Release"
 build-dir = "build/{wheel_tag}"
 wheel.packages = ["src/hsk"]
@@ -73,6 +73,8 @@ sdist.exclude = [
   "wheelhouse/*",
   "dist/*",
   "dist-ext/*",
+  "V0_2_1_PLAN.md",
+  "V0_3_0_PLAN.md",
 ]
 
 [tool.scikit-build.cmake.define]

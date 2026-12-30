@@ -3,6 +3,17 @@ name: ML Adapter Tests
 on:
   push:
     paths:
+      - "CMakeLists.txt"
+      - "pyproject.toml"
+      - "native/**"
+      - "src/hsk/ml/**"
+      - "tests/test_ml_*.py"
+      - ".github/workflows/ml-tests.yml"
+  pull_request:
+    paths:
+      - "CMakeLists.txt"
+      - "pyproject.toml"
+      - "native/**"
       - "src/hsk/ml/**"
       - "tests/test_ml_*.py"
       - ".github/workflows/ml-tests.yml"
@@ -30,7 +41,7 @@ jobs:
       - name: Install build and core dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "scikit-build-core>=0.10" "pybind11>=2.12" "numpy>=1.23" "scipy>=1.9" "pytest>=7"
+          python -m pip install "scikit-build-core>=0.10" "nanobind>=3.1" "numpy>=1.23" "scipy>=1.9" "pytest>=7"
 
       - name: Build and install hsk wheel (native)
         env:

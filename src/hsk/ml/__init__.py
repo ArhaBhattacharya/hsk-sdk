@@ -19,6 +19,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "build_warmstart_projection": ("torch", "build_warmstart_projection"),
     "TorchSparseStackActivationSketch": ("torch", "TorchSparseStackActivationSketch"),
     "eora_quant_repair": ("torch", "eora_quant_repair"),
+    "rbf_kernel_matmul": ("torch", "rbf_kernel_matmul"),
     # connectors
     "hydrate_from_duckdb": ("connectors", "hydrate_from_duckdb"),
     "update_from_arrow": ("connectors", "update_from_arrow"),

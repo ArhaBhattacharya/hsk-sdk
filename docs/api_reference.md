@@ -1,12 +1,14 @@
-# `hsk-sdk` Documentation & API Reference (`v0.2.0`)
+# `hsk-sdk` Documentation & API Reference (`v0.3.0`)
 
 `hsk-sdk` documentation is split by module:
 
 | Guide | Contents |
 | :--- | :--- |
-| **[Mathematical & Algorithmic Foundations](algorithms.md)** | Two-sided CountSketch + SRHT (`HSK1`), Block Krylov + Streaming TSQR, Randomized Nyström + PCG, and EoRA quantization repair. |
-| **[Core Python API (`hsk`)](api_core.md)** | `StreamingSketch`, `RollingFactorStream`, `rsvd_certified`, `adaptive_rsvd`, `HybridSketch`, `recommend_topk`, `HSK1` serialization, and RNG/norm utilities. |
-| **[Implicit Kernel Nyström & PCG (`hsk.nystrom`)](api_nystrom.md)** | `implicit_nystrom_fit`, `nystrom_pcg_solve`, `nystrom_pcg_solve_batched`, `implicit_kernel_matmul`, and `implicit_kernel_predict`. |
-| **[ML Adapters & Connectors (`hsk.ml`)](api_ml.md)** | `hsk.ml.sklearn` (`HSKTruncatedSVD`, `HSKPCA`, `hsk_preconditioner`, `HSKDriftDetector`), `hsk.ml.torch`, and `hsk.ml.connectors` (DuckDB, Arrow/Polars). |
-| **[DuckDB `2.0.x` LTS SQL API](api_duckdb.md)** <a id="duckdb-201-stable-c-api-v1-sql-functions"></a> | Stable C Extension API v1 SQL functions: `hsk_sketch_agg`, `hsk_sketch_merge`, `hsk_sketch_merge_agg`, `hsk_sketch_svd_list`, and `hsk_sketch_svd`. |
+| **[Mathematical & Algorithmic Foundations](algorithms.md)** | Hybrid and Pure SparseStack projections, unified `HSK2` storage with read-only `HSK1` compatibility, Block Krylov + Streaming TSQR, implicit-kernel Nyström, and activation-weighted repair. |
+| **[Core Python API (`hsk`)](api_core.md)** | `StreamingSketch`, `RollingFactorStream`, certified solvers, Pure SparseStack, `PcgStatus`, threading controls, and `HSK2` serialization. |
+| **[Implicit Kernel Nyström & PCG (`hsk.nystrom`)](api_nystrom.md)** | CPU/CUDA kernel products, status-bearing PCG results, `rbf_kernel_matmul`, and Nyström feature workflows. |
+| **[ML Adapters & Connectors (`hsk.ml`)](api_ml.md)** | Scikit-learn estimators, PyTorch RBF autograd and model tools, plus streaming Arrow and DuckDB connectors. |
+| **[DuckDB `2.0.x` LTS SQL API](api_duckdb.md)** <a id="duckdb-201-stable-c-api-v1-sql-functions"></a> | `hsk_sketch_agg`, Pure SparseStack and dense aggregates, merge functions, and SVD functions using `HSK2`. |
 | **[Installation Guide](installation.md)** | Prebuilt Python wheels (`cp311–cp315`), Linux CUDA wheels, DuckDB `2.0.x` LTS binary setup, source builds, and troubleshooting. |
+
+The Python extension is built with `nanobind >= 3.1`. The default serialized format is the 96-byte `HSK2` header. Readers can inspect legacy 88-byte `HSK1` blobs, which are not emitted by current writers.

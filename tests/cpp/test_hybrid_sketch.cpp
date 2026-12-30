@@ -396,6 +396,388 @@ int main() {
     }));
   }
 
+  // 8. fwht_soa8 bit-exactness vs scalar radix-4/2 FWHT (both even and odd log2(N))
+  {
+    for (std::size_t N : {std::size_t(16), std::size_t(32), std::size_t(64),
+                          std::size_t(128), std::size_t(256), std::size_t(512)}) {
+      std::vector<double> raw(8 * N);
+      hsk::detail::fill_gaussian_splitmix64(raw.data(), raw.size(), 9001ULL ^ N);
+      std::vector<double> soa(8 * N);
+      for (std::size_t c = 0; c < N; ++c) {
+        for (std::size_t r = 0; r < 8; ++r) {
+          soa[c * 8 + r] = raw[r * N + c];
+        }
+      }
+      hsk::HybridSketch::fwht_soa8(soa.data(), N);
+      double max_abs_diff = 0.0;
+      for (std::size_t r = 0; r < 8; ++r) {
+        std::vector<double> row(raw.begin() + static_cast<std::ptrdiff_t>(r * N),
+                                raw.begin() + static_cast<std::ptrdiff_t>((r + 1) * N));
+        hsk::HybridSketch::fwht_scalar(row.data(), N);
+        for (std::size_t c = 0; c < N; ++c) {
+          max_abs_diff = std::max(max_abs_diff, std::abs(soa[c * 8 + r] - row[c]));
+        }
+      }
+      HSK_CHECK(max_abs_diff == 0.0);
+    }
+  }
+
+  // 9. CholQR2 orthogonality on well-conditioned and kappa = 1e10 inputs (unmutated fallback)
+  {
+    const Index mr = 200, nc = 16;
+    MatrixXd M_good(mr, nc);
+    hsk::detail::fill_gaussian_splitmix64(M_good.data(), static_cast<std::size_t>(M_good.size()), 31415ULL);
+    MatrixXd Q_c = M_good;
+    MatrixXd R_c;
+    HSK_CHECK(hsk::detail::cholqr2_inplace(Q_c, &R_c));
+    const double orth_good = (Q_c.transpose() * Q_c - MatrixXd::Identity(nc, nc)).cwiseAbs().maxCoeff();
+    const double recon_good = (Q_c * R_c - M_good).norm() / M_good.norm();
+    HSK_CHECK(orth_good <= 1e-13);
+    HSK_CHECK(recon_good <= 1e-13);
+
+    // Construct ill-conditioned matrix with kappa = 1e10
+    MatrixXd G_u(mr, nc), G_v(nc, nc);
+    hsk::detail::fill_gaussian_splitmix64(G_u.data(), static_cast<std::size_t>(G_u.size()), 27182ULL);
+    hsk::detail::fill_gaussian_splitmix64(G_v.data(), static_cast<std::size_t>(G_v.size()), 14142ULL);
+    const MatrixXd U_o = hsk::detail::orth_householder(G_u);
+    const MatrixXd V_o = hsk::detail::orth_householder(G_v);
+    hsk::VectorXd sig(nc);
+    for (Index j = 0; j < nc; ++j) {
+      sig(j) = std::pow(10.0, -10.0 * static_cast<double>(j) / static_cast<double>(nc - 1));
+    }
+    const MatrixXd M_ill = U_o * sig.asDiagonal() * V_o.transpose();
+
+    MatrixXd Q_try = M_ill;
+    HSK_CHECK(!hsk::detail::cholqr2_inplace(Q_try));
+
+    const MatrixXd Q_ill = hsk::detail::orth(M_ill);
+    const double orth_ill = (Q_ill.transpose() * Q_ill - MatrixXd::Identity(nc, nc)).cwiseAbs().maxCoeff();
+    HSK_CHECK(orth_ill <= 1e-13);
+
+    MatrixXd Q_t, R_t;
+    hsk::detail::thin_qr(M_ill, Q_t, R_t);
+    HSK_CHECK((Q_t.transpose() * Q_t - MatrixXd::Identity(nc, nc)).cwiseAbs().maxCoeff() <= 1e-13);
+    HSK_CHECK((Q_t * R_t - M_ill).norm() / M_ill.norm() <= 1e-13);
+
+    const SvdResult svd_ill = hsk::detail::svd_from_Bt(V_o, M_ill, nc);
+    HSK_CHECK((svd_ill.S - sig).cwiseAbs().maxCoeff() <= 1e-11);
+    HSK_CHECK((svd_ill.V.transpose() * svd_ill.V - MatrixXd::Identity(nc, nc)).cwiseAbs().maxCoeff() <= 1e-13);
+  }
+
+  // 10. 96-byte HSK2 round-trip (CountSketchSRHT & PureSparseStack zeta in {4, 6}),
+  //     exact turnstile deletion (+1e5/-1e5), cross-family merge rejection,
+  //     read-only 88-byte HSK1 backward-compat deserialization, and shared-operator cache.
+  {
+    StreamingLowRank sk_cs(m, n, 4, 8, 4.0, 8.0, 42ULL);
+    sk_cs.update_dense(A);
+
+    // Shared-operator constructor produces identical state while reusing operator pointers
+    StreamingLowRank sk_cs_shared(m, n, 4, 8, 4.0, 8.0, 42ULL, sk_cs.om_ptr(), sk_cs.psi_ptr());
+    HSK_CHECK(sk_cs_shared.om_ptr().get() == sk_cs.om_ptr().get());
+    HSK_CHECK(sk_cs_shared.psi_ptr().get() == sk_cs.psi_ptr().get());
+    sk_cs_shared.update_dense(A);
+    HSK_CHECK(sk_cs_shared.yt() == sk_cs.yt() && sk_cs_shared.w() == sk_cs.w());
+
+    // Legacy 88-byte HSK1 backward-compat round-trip
+    const std::vector<std::uint8_t> blob_v1 = sk_cs.serialize();
+    const std::size_t expected_payload =
+        static_cast<std::size_t>(sk_cs.yt().size() + sk_cs.w().size()) * 8;
+    HSK_CHECK(blob_v1.size() == hsk::detail::kHeaderBytes + expected_payload);
+    HSK_CHECK(hsk::detail::load_pod<std::uint32_t>(blob_v1.data(), 0) == hsk::detail::kMagic);
+    const auto info_v1 = StreamingLowRank::inspect_buffer(blob_v1.data(), blob_v1.size());
+    HSK_CHECK(info_v1.format_version == 1 && info_v1.family == hsk::SketchFamily::CountSketchSRHT);
+    HSK_CHECK(info_v1.m == m && info_v1.n == n && info_v1.c_factor == 8.0);
+    const StreamingLowRank from_v1 =
+        StreamingLowRank::deserialize_from_buffer(blob_v1.data(), blob_v1.size());
+    HSK_CHECK(from_v1.family() == hsk::SketchFamily::CountSketchSRHT);
+    HSK_CHECK(from_v1.yt() == sk_cs.yt() && from_v1.w() == sk_cs.w());
+
+    // 96-byte HSK2 round-trip for CountSketchSRHT
+    const std::vector<std::uint8_t> blob_cs_v2 = sk_cs.serialize_v2();
+    HSK_CHECK(blob_cs_v2.size() == sk_cs.serialized_size_v2());
+    HSK_CHECK(blob_cs_v2.size() == hsk::detail::kHeaderBytesV2 + expected_payload);
+    HSK_CHECK(hsk::detail::load_pod<std::uint32_t>(blob_cs_v2.data(), 0) == hsk::detail::kMagicV2);
+    HSK_CHECK(hsk::detail::load_pod<std::uint32_t>(blob_cs_v2.data(), 4) == hsk::detail::kFormatVersionV2);
+    HSK_CHECK(hsk::detail::load_pod<std::uint64_t>(blob_cs_v2.data(), 80) == 0ULL);
+    const auto info_cs_v2 = StreamingLowRank::verify_buffer(blob_cs_v2.data(), blob_cs_v2.size());
+    HSK_CHECK(info_cs_v2.format_version == 2 && info_cs_v2.family == hsk::SketchFamily::CountSketchSRHT);
+    HSK_CHECK(info_cs_v2.c_factor == 8.0 && info_cs_v2.seed == 42ULL);
+    const StreamingLowRank from_cs_v2 =
+        StreamingLowRank::deserialize_from_buffer(blob_cs_v2.data(), blob_cs_v2.size());
+    HSK_CHECK(from_cs_v2.yt() == sk_cs.yt() && from_cs_v2.w() == sk_cs.w());
+
+    // Merging HSK2 + HSK2 raw buffers
+    std::vector<std::uint8_t> merged_cs_v2(blob_cs_v2.size());
+    StreamingLowRank::merge_buffers(blob_cs_v2.data(), blob_cs_v2.size(),
+                                    blob_cs_v2.data(), blob_cs_v2.size(),
+                                    merged_cs_v2.data(), merged_cs_v2.size());
+    const StreamingLowRank sk_cs_2x =
+        StreamingLowRank::deserialize_from_buffer(merged_cs_v2.data(), merged_cs_v2.size());
+    HSK_CHECK((sk_cs_2x.yt() - 2.0 * sk_cs.yt()).cwiseAbs().maxCoeff() < 1e-12);
+    HSK_CHECK((sk_cs_2x.w() - 2.0 * sk_cs.w()).cwiseAbs().maxCoeff() < 1e-12);
+
+    // Pure SparseStack for zeta in {4, 6}
+    for (int zeta : {4, 6}) {
+      StreamingLowRank sk_ss_dense =
+          StreamingLowRank::make_sparse_stack(m, n, 4, 8, 4.0, zeta, zeta, 42ULL);
+      StreamingLowRank sk_ss_coo =
+          StreamingLowRank::make_sparse_stack(m, n, 4, 8, 4.0, zeta, zeta, 42ULL);
+      sk_ss_dense.update_dense(A);
+      sk_ss_coo.update_coo(rows.data(), cols.data(), vals.data(), vals.size());
+      HSK_CHECK(sk_ss_dense.family() == hsk::SketchFamily::PureSparseStack);
+      HSK_CHECK(sk_ss_dense.zeta_omega() == zeta && sk_ss_dense.zeta_psi() == zeta);
+      HSK_CHECK((sk_ss_dense.yt() - sk_ss_coo.yt()).cwiseAbs().maxCoeff() < 1e-11);
+      HSK_CHECK((sk_ss_dense.w() - sk_ss_coo.w()).cwiseAbs().maxCoeff() < 1e-11);
+
+      // Verify bit-identical SplitMix64 word-slicing spec directly
+      {
+        const auto& om_ss = *sk_ss_dense.ss_om_ptr();
+        constexpr std::uint64_t kGolden = 0x9E3779B97F4A7C15ULL;
+        const Index dim = om_ss.out_dim();
+        const double inv_sqrt_z = 1.0 / std::sqrt(static_cast<double>(zeta));
+        std::vector<std::uint64_t> bt(static_cast<std::size_t>(zeta));
+        std::vector<std::uint32_t> ot(static_cast<std::size_t>(zeta));
+        std::uint32_t off = 0;
+        for (int t = 0; t < zeta; ++t) {
+          bt[static_cast<std::size_t>(t)] =
+              static_cast<std::uint64_t>(dim / zeta + (t < (dim % zeta) ? 1 : 0));
+          ot[static_cast<std::size_t>(t)] = off;
+          off += static_cast<std::uint32_t>(bt[static_cast<std::size_t>(t)]);
+        }
+        const auto loc = om_ss.locate(17);
+        for (int p = 0; p < zeta / 2; ++p) {
+          const std::uint64_t w = hsk::detail::splitmix64(
+              42ULL ^ (static_cast<std::uint64_t>(17) * kGolden + static_cast<std::uint64_t>(p)));
+          const std::uint64_t lo = w & 0xFFFFFFFFULL;
+          const std::uint64_t hi = w >> 32;
+          const std::uint32_t i0 = ot[static_cast<std::size_t>(2 * p)] +
+                                   static_cast<std::uint32_t>((lo * bt[static_cast<std::size_t>(2 * p)]) >> 32);
+          const std::uint32_t i1 = ot[static_cast<std::size_t>(2 * p + 1)] +
+                                   static_cast<std::uint32_t>((hi * bt[static_cast<std::size_t>(2 * p + 1)]) >> 32);
+          const double s0 = (w & 1ULL) ? -inv_sqrt_z : inv_sqrt_z;
+          const double s1 = (w & (1ULL << 32)) ? -inv_sqrt_z : inv_sqrt_z;
+          HSK_CHECK(loc.idx[2 * p] == i0 && loc.sgn[2 * p] == s0);
+          HSK_CHECK(loc.idx[2 * p + 1] == i1 && loc.sgn[2 * p + 1] == s1);
+        }
+      }
+
+      // Reconstruct rank-2 A via finalize
+      const SvdResult svd_ss = sk_ss_dense.finalize(4);
+      const MatrixXd A_ss = svd_ss.U * svd_ss.S.asDiagonal() * svd_ss.V.transpose();
+      HSK_CHECK((A - A_ss).norm() / A.norm() < 1e-10);
+
+      // 96-byte HSK2 serialization & round-trip
+      const std::vector<std::uint8_t> blob_ss = sk_ss_dense.serialize_v2();
+      HSK_CHECK(blob_ss.size() == hsk::detail::kHeaderBytesV2 + expected_payload);
+      HSK_CHECK(blob_ss == sk_ss_dense.serialize());
+      const auto info_ss = StreamingLowRank::verify_buffer(blob_ss.data(), blob_ss.size());
+      HSK_CHECK(info_ss.format_version == 2 && info_ss.family == hsk::SketchFamily::PureSparseStack);
+      HSK_CHECK(info_ss.zeta_omega == zeta && info_ss.zeta_psi == zeta);
+      const StreamingLowRank restored_ss =
+          StreamingLowRank::deserialize_from_buffer(blob_ss.data(), blob_ss.size());
+      HSK_CHECK(restored_ss.family() == hsk::SketchFamily::PureSparseStack);
+      HSK_CHECK(restored_ss.yt() == sk_ss_dense.yt() && restored_ss.w() == sk_ss_dense.w());
+
+      // Exact turnstile deletion (+1e5 / -1e5 -> error < 1e-11)
+      StreamingLowRank sk_turn =
+          StreamingLowRank::make_sparse_stack(m, n, 4, 8, 4.0, zeta, zeta, 42ULL);
+      const std::int64_t tr[4] = {1, 13, 37, 63};
+      const std::int64_t tc[4] = {2, 19, 29, 47};
+      const double tv_pos[4] = {1e5, -1e5, 1e5, 1e5};
+      const double tv_neg[4] = {-1e5, 1e5, -1e5, -1e5};
+      sk_turn.update_coo(tr, tc, tv_pos, 4);
+      sk_turn.update_coo(tr, tc, tv_neg, 4);
+      HSK_CHECK(sk_turn.yt().cwiseAbs().maxCoeff() < 1e-11);
+      HSK_CHECK(sk_turn.w().cwiseAbs().maxCoeff() < 1e-11);
+
+      // Also turnstile deletion on top of existing sketch state (+1e5 / -1e5 single entry)
+      const MatrixXd yt_before_t = sk_ss_dense.yt();
+      const MatrixXd w_before_t = sk_ss_dense.w();
+      sk_ss_dense.update(7, 11, 1e5);
+      sk_ss_dense.update(7, 11, -1e5);
+      HSK_CHECK((sk_ss_dense.yt() - yt_before_t).cwiseAbs().maxCoeff() < 1e-11);
+      HSK_CHECK((sk_ss_dense.w() - w_before_t).cwiseAbs().maxCoeff() < 1e-11);
+
+      // Cross-family merge rejection (object merge, merge_from_buffer, merge_buffers)
+      HSK_CHECK(throws_type<std::invalid_argument>([&]() { sk_cs.merge(restored_ss); }));
+      HSK_CHECK(throws_type<std::invalid_argument>([&]() { sk_ss_coo.merge(sk_cs); }));
+      HSK_CHECK(throws_type<std::invalid_argument>(
+          [&]() { sk_cs.merge_from_buffer(blob_ss.data(), blob_ss.size()); }));
+      HSK_CHECK(throws_type<std::invalid_argument>(
+          [&]() { sk_ss_coo.merge_from_buffer(blob_cs_v2.data(), blob_cs_v2.size()); }));
+      HSK_CHECK(throws_type<std::invalid_argument>(
+          [&]() { sk_ss_coo.merge_from_buffer(blob_v1.data(), blob_v1.size()); }));
+      std::vector<std::uint8_t> bad_out(blob_ss.size());
+      HSK_CHECK(throws_type<std::invalid_argument>([&]() {
+        StreamingLowRank::merge_buffers(blob_cs_v2.data(), blob_cs_v2.size(),
+                                        blob_ss.data(), blob_ss.size(),
+                                        bad_out.data(), bad_out.size());
+      }));
+    }
+  }
+
+  // 11. Tree TSQR parity (< 1e-12), residual_spectral_estimate_right,
+  //     and centered block_krylov_svd(..., col_mean) vs explicit (A - 1*mu^T)
+  //     on dense & CSR including mean = 1e6 cancellation stress.
+  {
+    // 11a. Tree TSQR parity across 1 vs 4 threads on tall matrix (multiple 256-row blocks)
+    const Index tm = 1536, tn = 48;
+    MatrixXd U_t(tm, 5), V_t(tn, 5);
+    hsk::detail::fill_gaussian_splitmix64(U_t.data(), static_cast<std::size_t>(U_t.size()), 501ULL);
+    hsk::detail::fill_gaussian_splitmix64(V_t.data(), static_cast<std::size_t>(V_t.size()), 502ULL);
+    U_t = hsk::detail::orth(U_t);
+    V_t = hsk::detail::orth(V_t);
+    hsk::VectorXd s_t(5);
+    s_t << 25.0, 12.0, 5.0, 2.0, 0.8;
+    MatrixXd Noise(tm, tn);
+    hsk::detail::fill_gaussian_splitmix64(Noise.data(), static_cast<std::size_t>(Noise.size()), 503ULL);
+    const MatrixXd A_tall = U_t * s_t.asDiagonal() * V_t.transpose() + 1e-3 * Noise;
+
+    hsk::BlockKrylovOptions bopts;
+    bopts.rank = 5;
+    bopts.oversample = 6;
+    bopts.power_iters = 2;
+    bopts.seed = 101ULL;
+    bopts.compute_u = true;
+
+    hsk::set_num_threads(1);
+    const SvdResult r1 = hsk::block_krylov_svd(A_tall, bopts);
+    hsk::set_num_threads(4);
+    const SvdResult r4 = hsk::block_krylov_svd(A_tall, bopts);
+    hsk::set_num_threads(1);
+    HSK_CHECK((r1.S - r4.S).cwiseAbs().maxCoeff() < 1e-12);
+    HSK_CHECK((r1.V - r4.V * (r4.V.transpose() * r1.V)).norm() < 1e-12);
+    HSK_CHECK((r1.U - r4.U * (r4.U.transpose() * r1.U)).norm() < 1e-12);
+
+    // 11b. residual_spectral_estimate_right (compute_u = false) on dense & CSR views
+    const Index rm = 120, rn = 60;
+    MatrixXd G1(rm, rn), G2(rn, rn);
+    hsk::detail::fill_gaussian_splitmix64(G1.data(), static_cast<std::size_t>(G1.size()), 601ULL);
+    hsk::detail::fill_gaussian_splitmix64(G2.data(), static_cast<std::size_t>(G2.size()), 602ULL);
+    const MatrixXd Ur = hsk::detail::orth(G1);
+    const MatrixXd Vr = hsk::detail::orth(G2);
+    hsk::VectorXd sr = hsk::VectorXd::Zero(rn);
+    sr(0) = 12.0; sr(1) = 6.0; sr(2) = 3.0; sr(3) = 0.5; sr(4) = 0.2;
+    for (Index j = 5; j < rn; ++j) sr(j) = 0.05 * std::pow(0.9, static_cast<double>(j - 5));
+    const MatrixXd B_spec = Ur * sr.asDiagonal() * Vr.transpose();
+
+    hsk::BlockKrylovOptions ropts;
+    ropts.rank = 3;
+    ropts.oversample = 8;
+    ropts.power_iters = 3;
+    ropts.seed = 202ULL;
+    ropts.compute_u = false;
+
+    hsk::StridedDenseView<double> b_dview{B_spec.data(), rm, rn, 1, rm};
+    const SvdResult r_right = hsk::block_krylov_svd(b_dview, ropts);
+    HSK_CHECK(r_right.U.size() == 0 && r_right.V.rows() == rn && r_right.V.cols() == 3);
+    const double est_dense = hsk::residual_spectral_estimate_right(b_dview, r_right.V, 25, 11ULL);
+    HSK_CHECK(est_dense > 0.45 && est_dense < 0.55);
+
+    std::vector<std::int32_t> bip(static_cast<std::size_t>(rm + 1), 0);
+    std::vector<std::int32_t> bix;
+    std::vector<double> bval;
+    for (Index i = 0; i < rm; ++i) {
+      for (Index j = 0; j < rn; ++j) {
+        bix.push_back(static_cast<std::int32_t>(j));
+        bval.push_back(B_spec(i, j));
+      }
+      bip[static_cast<std::size_t>(i + 1)] = static_cast<std::int32_t>(bix.size());
+    }
+    hsk::CsrMatView<std::int32_t, double> b_cview{rm, rn, bip.data(), bix.data(), bval.data(), bval.size()};
+    const double est_csr = hsk::residual_spectral_estimate_right(b_cview, r_right.V, 25, 11ULL);
+    HSK_CHECK(std::abs(est_dense - est_csr) < 1e-11);
+
+    // 11c. Centered block_krylov_svd(..., col_mean) vs explicit (A - 1*mu^T) with mean = 1e6 stress
+    const Index cm = 320, cn = 32;
+    MatrixXd Uc(cm, 3), Vc(cn, 3);
+    hsk::detail::fill_gaussian_splitmix64(Uc.data(), static_cast<std::size_t>(Uc.size()), 701ULL);
+    hsk::detail::fill_gaussian_splitmix64(Vc.data(), static_cast<std::size_t>(Vc.size()), 702ULL);
+    Uc.rowwise() -= Uc.colwise().mean();
+    Uc = hsk::detail::orth(Uc);
+    Vc = hsk::detail::orth(Vc);
+    hsk::VectorXd sc(3);
+    sc << 18.0, 7.0, 2.5;
+    const MatrixXd Delta = Uc * sc.asDiagonal() * Vc.transpose();
+    hsk::VectorXd mu(cn);
+    for (Index j = 0; j < cn; ++j) mu(j) = 1e6 + 13.25 * static_cast<double>(j + 1);
+    const MatrixXd A_shifted = Delta.rowwise() + mu.transpose();
+    const MatrixXd A_explicit = A_shifted.rowwise() - mu.transpose();
+
+    hsk::BlockKrylovOptions copts;
+    copts.rank = 3;
+    copts.oversample = 6;
+    copts.power_iters = 2;
+    copts.seed = 303ULL;
+    copts.compute_u = true;
+
+    const SvdResult svd_exp = hsk::block_krylov_svd(A_explicit, copts);
+    hsk::StridedDenseView<double> sh_dview{A_shifted.data(), cm, cn, 1, cm};
+    const SvdResult svd_cdense = hsk::block_krylov_svd(sh_dview, copts, nullptr, &mu);
+    HSK_CHECK((svd_cdense.S - sc).cwiseAbs().maxCoeff() < 1e-7);
+    HSK_CHECK((svd_cdense.S - svd_exp.S).cwiseAbs().maxCoeff() < 1e-9);
+    HSK_CHECK((svd_cdense.V - svd_exp.V * (svd_exp.V.transpose() * svd_cdense.V)).norm() < 1e-9);
+    HSK_CHECK((svd_cdense.U - svd_exp.U * (svd_exp.U.transpose() * svd_cdense.U)).norm() < 1e-9);
+
+    // Dense-stored CSR with mean = 1e6 cancellation stress
+    std::vector<std::int32_t> sip(static_cast<std::size_t>(cm + 1), 0);
+    std::vector<std::int32_t> six;
+    std::vector<double> sval;
+    for (Index i = 0; i < cm; ++i) {
+      for (Index j = 0; j < cn; ++j) {
+        six.push_back(static_cast<std::int32_t>(j));
+        sval.push_back(A_shifted(i, j));
+      }
+      sip[static_cast<std::size_t>(i + 1)] = static_cast<std::int32_t>(six.size());
+    }
+    hsk::CsrMatView<std::int32_t, double> sh_cview{cm, cn, sip.data(), six.data(), sval.data(), sval.size()};
+    const SvdResult svd_ccsr = hsk::block_krylov_svd(sh_cview, copts, nullptr, &mu);
+    HSK_CHECK((svd_ccsr.S - sc).cwiseAbs().maxCoeff() < 1e-7);
+    HSK_CHECK((svd_ccsr.S - svd_exp.S).cwiseAbs().maxCoeff() < 1e-9);
+    HSK_CHECK((svd_ccsr.V - svd_exp.V * (svd_exp.V.transpose() * svd_ccsr.V)).norm() < 1e-9);
+    HSK_CHECK((svd_ccsr.U - svd_exp.U * (svd_exp.U.transpose() * svd_ccsr.U)).norm() < 1e-9);
+
+    // Non-cancelling centered Frobenius norm check at mean = 1e6
+    MatrixXd Q_probe = MatrixXd::Identity(cn, 4);
+    MatrixXd Z_dense = MatrixXd::Zero(cn, 4), Z_csr = MatrixXd::Zero(cn, 4);
+    double frob_dense = 0.0, frob_csr = 0.0;
+    hsk::dense_fused_ata<double>(A_shifted.data(), cm, cn, 1, cm, Q_probe.data(), 4,
+                                 Z_dense.data(), &frob_dense, &mu);
+    hsk::csr_fused_ata<std::int32_t, double>(cm, cn, sip.data(), six.data(), sval.data(), sval.size(),
+                                             Q_probe.data(), 4, Z_csr.data(), &frob_csr, &mu);
+    const double frob_ref = A_explicit.squaredNorm();
+    HSK_CHECK(std::abs(frob_dense - frob_ref) <= 1e-9 * frob_ref);
+    HSK_CHECK(std::abs(frob_csr - frob_ref) <= 1e-9 * frob_ref);
+    HSK_CHECK((Z_dense - Z_csr).cwiseAbs().maxCoeff() < 1e-8);
+
+    // Genuinely sparse CSR centered Krylov (with empty rows) vs explicit dense (A_sp - 1*mu_sp^T)
+    MatrixXd A_sp = MatrixXd::Zero(cm, cn);
+    std::vector<std::int32_t> sp_ip(static_cast<std::size_t>(cm + 1), 0);
+    std::vector<std::int32_t> sp_ix;
+    std::vector<double> sp_val;
+    hsk::detail::SplitMix64 srng(888ULL);
+    for (Index i = 0; i < cm; ++i) {
+      if (i % 10 != 0) {  // leave every 10th row completely empty
+        for (Index j = 0; j < cn; ++j) {
+          if ((srng.next() & 7ULL) == 0ULL) {
+            const double v = static_cast<double>(srng.next() >> 11) * 0x1.0p-53 * 4.0 - 2.0;
+            A_sp(i, j) = v;
+            sp_ix.push_back(static_cast<std::int32_t>(j));
+            sp_val.push_back(v);
+          }
+        }
+      }
+      sp_ip[static_cast<std::size_t>(i + 1)] = static_cast<std::int32_t>(sp_ix.size());
+    }
+    hsk::VectorXd mu_sp = A_sp.colwise().mean().transpose();
+    const MatrixXd A_sp_centered = A_sp.rowwise() - mu_sp.transpose();
+    hsk::CsrMatView<std::int32_t, double> sp_cview{cm, cn, sp_ip.data(), sp_ix.data(), sp_val.data(), sp_val.size()};
+    const SvdResult svd_sp_exp = hsk::block_krylov_svd(A_sp_centered, copts);
+    const SvdResult svd_sp_imp = hsk::block_krylov_svd(sp_cview, copts, nullptr, &mu_sp);
+    HSK_CHECK((svd_sp_imp.S - svd_sp_exp.S).cwiseAbs().maxCoeff() < 1e-10);
+    HSK_CHECK((svd_sp_imp.V * svd_sp_imp.V.transpose() - svd_sp_exp.V * svd_sp_exp.V.transpose()).norm() < 1e-10);
+  }
+
   std::cout << "test_hybrid_sketch passed\n";
   return 0;
 }

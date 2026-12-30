@@ -10,12 +10,12 @@ authors:
 repository-code: "https://github.com/ArhaBhattacharya/hsk-sdk"
 url: "https://github.com/ArhaBhattacharya/hsk-sdk"
 license: Apache-2.0
-version: "0.2.0"
-date-released: "2026-12-06"
+version: "0.3.0"
+date-released: "2026-12-30"
 abstract: >-
   Native C++17/Eigen/CUDA Python package and DuckDB 2.0 LTS Stable C API v1
   extension for single-pass, mergeable, turnstile low-rank matrix sketching
-  (HSK1), certified multi-pass Block Krylov SVD with TSQR, tiled implicit
+  (HSK2; read-only HSK1 compatibility), certified multi-pass Block Krylov SVD with TSQR, tiled implicit
   kernel Nyström preconditioned conjugate gradient solvers, and scikit-learn,
   PyTorch (PiSSA/EoRA), and Apache Arrow adapters.
 keywords:

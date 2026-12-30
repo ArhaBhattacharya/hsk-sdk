@@ -38,9 +38,11 @@ $$
 
 and lifts the thin SVD of $X^\top$ to $A \approx Q X \approx U_k \mathrm{diag}(S_k) V_k^\top$.
 
-### Binary Wire Format (`HSK1`)
+### Binary Wire Format (`HSK2`)
 
-Native CPU, CUDA, and DuckDB backends share an 88-byte little-endian header (`magic = 0x314B5348`, `"HSK1"`) followed by column-major `float64` payloads `Yt` ($l \times m$) and `W` ($s \times n$), protected by a 64-bit word-level checksum. All test matrices derive deterministically from `SplitMix64` (no `<random>`), guaranteeing cross-OS reproducibility.
+Native CPU, CUDA, and DuckDB backends write a 96-byte little-endian `HSK2` header followed by column-major FP64 payloads `Yt` ($l \times m$) and `W` ($s \times n$), protected by a 64-bit checksum. `HSK2` identifies the sketch family and stores either the hybrid `c_factor` or the Pure SparseStack pair `(zeta_omega, zeta_psi)` in its parameter field. Pure SparseStack supports zeta values 4 and 6 with balanced blocks and deterministic `SplitMix64` word slicing. Readers inspect and deserialize legacy 88-byte `HSK1` blobs. Current writers emit `HSK2`; merging different sketch families raises `ValueError`. FP64 payloads preserve accurate turnstile cancellation.
+
+`HSK2` uses `magic = "HSK2"` and version 2. Python exposes `HEADER_BYTES = 96` and `HEADER_BYTES_V1 = 88`. CPU, CUDA, and DuckDB implementations share the wire layout and checksum semantics.
 
 ---
 

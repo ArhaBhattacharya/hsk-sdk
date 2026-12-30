@@ -2,6 +2,32 @@
 
 All notable changes to `hsk-sdk` are documented in this file.
 
+## [0.3.0] - 2026-12-30
+
+### Breaking Changes
+- `PcgResult` and `BatchedPcgResult` include `PcgStatus` (`status` / `col_status`), and CUDA `nystrom_pcg` returns a 7-tuple.
+- `HSKTruncatedSVD`, `HSKPCA`, and `HSKDriftDetector` defer hyperparameter validation to `fit()` / `partial_fit()` for `clone()` safety.
+- `HSKSparseIterableDataset` with `batch_size=None` yields full projected chunk tensors instead of single rows.
+- Current native and DuckDB writers now emit the 96-byte `HSK2` format. Native readers retain compatibility for loading and inspecting 88-byte `HSK1` sketches. Merging different sketch families is rejected.
+- The Python extension build now uses `nanobind >= 3.1`.
+
+### Added
+- Added Pure SparseStack CPU, CUDA, and DuckDB sketch support with deterministic balanced projections and zeta values 4 or 6.
+- Added DuckDB dense-vector aggregation and configurable Pure SparseStack aggregation alongside the hybrid COO aggregate.
+- Added CPU and CUDA implicit centering for supported dense and CSR Block Krylov paths, plus explicit PCG status results.
+- Added differentiable PyTorch RBF kernel products, sparse CUDA Block Krylov support, and event-synchronized DLPack result transfer.
+- Added Windows clang-cl SIMD wheel coverage and isolated experimental Windows ARM64 wheel builds.
+- Added a source-to-document API parity check and release smoke coverage for optional-import behavior.
+
+### Changed
+- Nyström cosine products now normalize rows before the Gram product. Custom PCG factors reject invalid eigenvalues and use order-independent preconditioning.
+- Scikit-learn estimators defer validation until fitting so they remain clone-compatible. DuckDB hydration executes against registered Arrow views, and Arrow readers stream batches without collecting them all at once.
+- Current native CPU, CUDA, and DuckDB implementations share one HSK2 wire format. Legacy HSK1 is read-only compatibility.
+
+### Fixed
+- Corrected centered CPU and CUDA HSKPCA routing, drift-detector behavior for empty sparse windows, and per-column PCG status reporting.
+- Added input and staging checks for sparse CUDA operations, including duplicate canonicalization and integer-range validation.
+
 ## [0.2.0]
 
 ### Added

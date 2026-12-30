@@ -23,6 +23,8 @@
 #pragma once
 
 #include "hybrid_sketch.hpp"
+#include "thread_pool.hpp"
+#include <optional>
 
 #include <algorithm>
 #include <cmath>
@@ -54,11 +56,15 @@ struct NystromFactors {
   Index n = 0, k = 0;
 };
 
+enum class PcgStatus : int { Converged = 0, MaxIters = 1, ZeroRhs = 2, Breakdown = 3 };
+
 struct PcgResult {
   int iters = 0;
   double rel_residual = 0.0;               // max over active columns (batched)
+  PcgStatus status = PcgStatus::MaxIters;  // aggregate status across columns
   std::vector<int> col_iters;              // per-column (batched / single)
   std::vector<double> col_rel_residual;    // per-column
+  std::vector<PcgStatus> col_status;       // per-column status
 };
 
 namespace detail {
@@ -88,74 +94,135 @@ inline VectorXd row_sq_norms(const double* X, Index rows, Index d) {
   return M.rowwise().squaredNorm();
 }
 
-// In-place Gram tile -> kernel tile (identical formulas to kernel_gram_to_kernel_tile_f64).
-inline void gram_to_kernel(MatrixXd& G, KernelType kt, const double* na, const double* nb,
-                           double gamma) {
-  if (kt == KernelType::Linear) return;
-  const Index bm = G.rows(), bn = G.cols();
-  for (Index c = 0; c < bn; ++c) {
-    double* col = G.data() + c * bm;
-    const double nbc = nb[c];
-    if (kt == KernelType::RBF) {
-      for (Index r = 0; r < bm; ++r) {
-        const double dist2 = std::max(0.0, na[r] + nbc - 2.0 * col[r]);
-        col[r] = std::exp(-gamma * dist2);
-      }
-    } else {
-      for (Index r = 0; r < bm; ++r) {
-        const double denom = std::sqrt(na[r] * nbc);
-        col[r] = (denom > 1e-30) ? (col[r] / denom) : 0.0;
-      }
+// Scale each row before taking its norm: safe for subnormal and huge features.
+inline RowMatXd unit_rows(const double* X, Index rows, Index d) {
+  Eigen::Map<const RowMatXd> M(X, rows, d);
+  RowMatXd U(rows, d);
+  for (Index i = 0; i < rows; ++i) {
+    const double scale = M.row(i).cwiseAbs().maxCoeff();
+    if (scale == 0.0) U.row(i).setZero();
+    else {
+      U.row(i) = M.row(i) / scale;
+      U.row(i) /= U.row(i).norm();
     }
   }
+  return U;
 }
 
+// Owns only cached norms / normalized cosine features. Reused for a whole fit or solve.
+struct KernelWorkspace {
+  KernelType kernel;
+  const double *a, *b;
+  Index m, n, d;
+  double gamma;
+  bool symmetric;
+  RowMatXd unit_a, unit_b;
+  VectorXd na, nb;
+  KernelWorkspace(KernelType kt, const double* XA, Index ma, const double* XB, Index nbrows,
+                  Index dims, double g)
+      : kernel(kt), a(XA), b(XB), m(ma), n(nbrows), d(dims), gamma(g),
+        symmetric(XA == XB && ma == nbrows) {
+    if (kernel == KernelType::Cosine) {
+      unit_a = unit_rows(a, m, d);
+      a = unit_a.data();
+      if (symmetric) b = a;
+      else { unit_b = unit_rows(b, n, d); b = unit_b.data(); }
+    } else if (kernel == KernelType::RBF) {
+      na = row_sq_norms(a, m, d);
+      if (!na.allFinite())
+        throw std::invalid_argument("implicit_kernel_matmul: squared row norms overflowed / non-finite");
+      if (!symmetric) nb = row_sq_norms(b, n, d);
+      if (!symmetric && !nb.allFinite())
+        throw std::invalid_argument("implicit_kernel_matmul: squared row norms overflowed / non-finite");
+    }
+  }
+  void transform(MatrixXd& G, Index i0, Index j0) const {
+    if (kernel != KernelType::RBF) return;  // cosine features already have unit norm
+    G *= -2.0;
+    G.colwise() += na.segment(i0, G.rows());
+    const VectorXd& norms_b = symmetric ? na : nb;
+    G.rowwise() += norms_b.segment(j0, G.cols()).transpose();
+    if (!G.allFinite())
+      throw std::invalid_argument("implicit_kernel_matmul: squared distances overflowed / non-finite");
+    G = (-gamma * G.array().max(0.0)).exp().matrix();
+  }
+  void matmul(const Eigen::Ref<const MatrixXd>& Omega, Eigen::Ref<MatrixXd> Y,
+              Index k_tile) const {
+    if (k_tile < 1) throw std::invalid_argument("implicit_kernel_matmul: k_tile must be >= 1");
+    if (Omega.rows() != n || Y.rows() != m || Y.cols() != Omega.cols())
+      throw std::invalid_argument("implicit_kernel_matmul: Omega must be n x l and Y must be m x l");
+    if (!Omega.allFinite()) throw std::invalid_argument("implicit_kernel_matmul: non-finite Omega");
+    Y.setZero();
+    const Index l = Omega.cols();
+    if (l == 0) return;
+    Eigen::Map<const RowMatXd> A(a, m, d), B(b, n, d);
+    const Index br = std::min<Index>(k_tile, 256), bc = std::min<Index>(k_tile, 512);
+    const Index blocks = (m + br - 1) / br;
+    const int T = static_cast<int>(std::min<Index>(get_num_threads(), blocks));
+    if (kernel != KernelType::RBF &&
+        static_cast<long double>(d) * (static_cast<long double>(m) + n) <
+            static_cast<long double>(m) * n) {
+      MatrixXd tmp(d, l);
+      tmp.noalias() = B.transpose() * Omega;
+      parallel_for(T, [&](int t) {
+        for (Index i = t; i < blocks; i += T) {
+          const Index i0 = i * br, bm = std::min(br, m - i0);
+          Y.middleRows(i0, bm).noalias() = A.middleRows(i0, bm) * tmp;
+        }
+      });
+      return;
+    }
+    const bool private_sym = symmetric &&
+        static_cast<long double>(n) * l * sizeof(double) * T <= 64.0L * 1024 * 1024;
+    std::vector<MatrixXd> local;
+    if (private_sym && T > 1) {
+      local.resize(static_cast<std::size_t>(T));
+      for (auto& v : local) v.setZero(m, l);
+    }
+    parallel_for(T, [&](int t) {
+      Eigen::Ref<MatrixXd> out = (private_sym && T > 1) ? Eigen::Ref<MatrixXd>(local[static_cast<std::size_t>(t)]) : Y;
+      MatrixXd G;
+      for (Index i = t; i < blocks; i += T) {
+        const Index i0 = i * br, bm = std::min(br, m - i0);
+        Index j0 = 0;
+        if (private_sym) {
+          // Square diagonal block followed by rectangular upper-triangular blocks.
+          G.noalias() = A.middleRows(i0, bm) * B.middleRows(i0, bm).transpose();
+          transform(G, i0, i0);
+          out.middleRows(i0, bm).noalias() += G * Omega.middleRows(i0, bm);
+          j0 = i0 + bm;
+        }
+        for (; j0 < n; j0 += bc) {
+          const Index bn = std::min(bc, n - j0);
+          G.noalias() = A.middleRows(i0, bm) * B.middleRows(j0, bn).transpose();
+          transform(G, i0, j0);
+          out.middleRows(i0, bm).noalias() += G * Omega.middleRows(j0, bn);
+          if (private_sym)
+            out.middleRows(j0, bn).noalias() += G.transpose() * Omega.middleRows(i0, bm);
+        }
+      }
+    });
+    if (private_sym && T > 1)
+      for (int t = 0; t < T; ++t) Y += local[static_cast<std::size_t>(t)];
+  }
+};
 }  // namespace detail
 
-// Y (m x l) = K(X_A [m x d], X_B [n x d]) * Omega (n x l).
-// Symmetric (half-work) path when X_A == X_B (same pointer) and m == n.
+// Y (m x l) = K(X_A, X_B) Omega. Feature matrices are contiguous row-major.
 inline void implicit_kernel_matmul(KernelType kt, const double* XA, Index m, const double* XB,
                                    Index n, Index d, double gamma,
                                    const Eigen::Ref<const MatrixXd>& Omega,
                                    Eigen::Ref<MatrixXd> Y, Index k_tile = 1024,
                                    bool validate = true) {
   detail::nystrom_check_kernel(kt, gamma, "implicit_kernel_matmul");
-  if (k_tile < 1) throw std::invalid_argument("implicit_kernel_matmul: k_tile must be >= 1");
-  if (Omega.rows() != n || Y.rows() != m || Y.cols() != Omega.cols())
-    throw std::invalid_argument("implicit_kernel_matmul: Omega must be n x l and Y must be m x l");
+  if (m < 1 || n < 1 || d < 1 || XA == nullptr || XB == nullptr)
+    throw std::invalid_argument("implicit_kernel_matmul: invalid feature dimensions / pointer");
   if (validate) {
     detail::nystrom_check_features(XA, m, d, "implicit_kernel_matmul");
-    if (XB != XA) detail::nystrom_check_features(XB, n, d, "implicit_kernel_matmul");
+    if (XB != XA || m != n) detail::nystrom_check_features(XB, n, d, "implicit_kernel_matmul");
   }
-  const Index l = Omega.cols();
-  Y.setZero();
-  if (l == 0) return;
-
-  const bool is_sym = (XA == XB && m == n);
-  VectorXd na, nb;
-  if (kt != KernelType::Linear) {
-    na = detail::row_sq_norms(XA, m, d);
-    nb = is_sym ? na : detail::row_sq_norms(XB, n, d);
-  }
-  const double* pna = na.data();
-  const double* pnb = is_sym ? na.data() : nb.data();
-
-  MatrixXd G;
-  for (Index i0 = 0; i0 < m; i0 += k_tile) {
-    const Index bm = std::min(k_tile, m - i0);
-    Eigen::Map<const detail::RowMatXd> Xi(XA + static_cast<std::size_t>(i0) * d, bm, d);
-    const Index j_start = is_sym ? i0 : 0;
-    for (Index j0 = j_start; j0 < n; j0 += k_tile) {
-      const Index bn = std::min(k_tile, n - j0);
-      Eigen::Map<const detail::RowMatXd> Xj(XB + static_cast<std::size_t>(j0) * d, bn, d);
-      G.noalias() = Xi * Xj.transpose();
-      detail::gram_to_kernel(G, kt, pna ? pna + i0 : nullptr, pnb ? pnb + j0 : nullptr, gamma);
-      Y.middleRows(i0, bm).noalias() += G * Omega.middleRows(j0, bn);
-      if (is_sym && j0 > i0) {
-        Y.middleRows(j0, bn).noalias() += G.transpose() * Omega.middleRows(i0, bm);
-      }
-    }
-  }
+  detail::KernelWorkspace work(kt, XA, m, XB, n, d, gamma);
+  work.matmul(Omega, Y, k_tile);
 }
 
 inline NystromFactors implicit_nystrom_fit(const double* X, Index n, Index d,
@@ -175,14 +242,19 @@ inline NystromFactors implicit_nystrom_fit(const double* X, Index n, Index d,
                                    cfg.seed);
   Omega = detail::orth(Omega);
 
+  detail::KernelWorkspace work(cfg.kernel, X, n, X, n, d, cfg.gamma);
   MatrixXd Y(n, l);
   for (int p = 0; p < cfg.power_iters; ++p) {
-    implicit_kernel_matmul(cfg.kernel, X, n, X, n, d, cfg.gamma, Omega, Y, k_tile, false);
+    work.matmul(Omega, Y, k_tile);
+    if (!Y.allFinite()) throw std::invalid_argument("implicit_nystrom_fit: sketch overflowed / non-finite");
     Omega = detail::orth(Y);
   }
-  implicit_kernel_matmul(cfg.kernel, X, n, X, n, d, cfg.gamma, Omega, Y, k_tile, false);
+  work.matmul(Omega, Y, k_tile);
+  if (!Y.allFinite()) throw std::invalid_argument("implicit_nystrom_fit: sketch overflowed / non-finite");
 
-  const double nu_base = std::max(1e-14, cfg.shift_eps * Y.norm());
+  const double shift = cfg.shift_eps * Y.stableNorm();
+  if (!std::isfinite(shift)) throw std::invalid_argument("implicit_nystrom_fit: shift overflowed / non-finite");
+  const double nu_base = std::max(1e-14, shift);
   Y.noalias() += nu_base * Omega;
 
   MatrixXd B = Omega.transpose() * Y;
@@ -234,23 +306,37 @@ inline NystromFactors implicit_nystrom_fit(const double* X, Index n, Index d,
 
 namespace detail {
 
-inline void check_factors(const NystromFactors* f, Index n, const char* who) {
-  if (f == nullptr || f->k == 0) return;
-  if (f->U.rows() != n || f->U.cols() != f->k || f->Lambda.size() != f->k)
+// Non-owning factor view for Python arrays (C/F ordered or strided), without changing
+// the owning public NystromFactors structure or existing solver signatures.
+using FactorMatrixRef = Eigen::Ref<const MatrixXd, 0, Eigen::Stride<Eigen::Dynamic, Eigen::Dynamic>>;
+struct NystromFactorView {
+  FactorMatrixRef U;
+  Eigen::Ref<const VectorXd> Lambda;
+  Index k;
+  NystromFactorView(FactorMatrixRef u, Eigen::Ref<const VectorXd> l, Index cols)
+      : U(u), Lambda(l), k(cols) {}
+  explicit NystromFactorView(const NystromFactors& f) : U(f.U), Lambda(f.Lambda), k(f.k) {}
+};
+inline void check_factors(const NystromFactorView* f, Index n, const char* who) {
+  if (f == nullptr) return;
+  if (f->k < 0 || f->U.rows() != n || f->U.cols() != f->k || f->Lambda.size() != f->k)
     throw std::invalid_argument(std::string(who) + ": Nystrom factors do not match n");
-  if (!f->U.allFinite() || !f->Lambda.allFinite())
-    throw std::invalid_argument(std::string(who) + ": non-finite Nystrom factors");
+  if (!f->U.allFinite() || !f->Lambda.allFinite() || (f->Lambda.array() < 0.0).any())
+    throw std::invalid_argument(std::string(who) + ": Nystrom factors must be finite with Lambda >= 0");
 }
-
-}  // namespace detail
+inline void check_factors(const NystromFactors* f, Index n, const char* who) {
+  if (!f) return;
+  NystromFactorView view(*f);
+  check_factors(&view, n, who);
+}
 
 // Multi-RHS Nystrom-PCG: (K + lambda I) Alpha[:, j] = B[:, j] for every column j, with
 // per-column convergence masking (converged / zero / breakdown columns stop updating).
-inline PcgResult nystrom_pcg_solve_batched(KernelType kt, const double* X, Index n, Index d,
+inline PcgResult nystrom_pcg_solve_view(KernelType kt, const double* X, Index n, Index d,
                                            double gamma, double lambda,
                                            const Eigen::Ref<const MatrixXd>& B,
                                            Eigen::Ref<MatrixXd> Alpha,
-                                           const NystromFactors* factors = nullptr,
+                                           const NystromFactorView* factors = nullptr,
                                            double tol = 1e-8, int max_iters = 200,
                                            Index k_tile = 1024) {
   detail::nystrom_check_kernel(kt, gamma, "nystrom_pcg_solve");
@@ -267,22 +353,42 @@ inline PcgResult nystrom_pcg_solve_batched(KernelType kt, const double* X, Index
   detail::nystrom_check_features(X, n, d, "nystrom_pcg_solve");
   detail::check_factors(factors, n, "nystrom_pcg_solve");
 
-  const bool use_pc = factors != nullptr && factors->k > 0;
-  const double mu = use_pc ? std::max(0.0, factors->Lambda(factors->k - 1)) + lambda : lambda;
-  VectorXd pc_scale;
+  KernelWorkspace work(kt, X, n, X, n, d, gamma);
+  std::vector<Index> selected;
+  if (factors && factors->k > 0) {
+    const double max_lambda = factors->Lambda.maxCoeff();
+    // S^2 - nu_total can leave positive roundoff in the numerical nullspace.
+    // Exclude it at zero / tiny lambda so it cannot set the preconditioner's mu.
+    const double eps_active = 1e-12 * max_lambda + 1e-12 * lambda;
+    for (Index i = 0; i < factors->k; ++i)
+      if (factors->Lambda(i) + lambda > eps_active) selected.push_back(i);
+  }
+  bool use_pc = !selected.empty();
+  MatrixXd selected_U;
+  std::optional<FactorMatrixRef> pc_U;
+  VectorXd pc_weight;
   if (use_pc) {
-    pc_scale.resize(factors->k);
-    for (Index i = 0; i < factors->k; ++i) {
-      const double denom = factors->Lambda(i) + lambda;
-      pc_scale(i) = (denom > 0.0) ? (mu / denom - 1.0) : 0.0;
+    const Index k = static_cast<Index>(selected.size());
+    double min_lambda = std::numeric_limits<double>::infinity();
+    for (Index i : selected) min_lambda = std::min(min_lambda, factors->Lambda(i));
+    const double mu = min_lambda + lambda;
+    pc_weight.resize(k);
+    for (Index i = 0; i < k; ++i)
+      pc_weight(i) = mu / (factors->Lambda(selected[static_cast<std::size_t>(i)]) + lambda);
+    if (k == factors->k) pc_U.emplace(factors->U);
+    else {
+      selected_U.resize(n, k);
+      for (Index i = 0; i < k; ++i) selected_U.col(i) = factors->U.col(selected[static_cast<std::size_t>(i)]);
+      pc_U.emplace(selected_U);
     }
   }
   auto apply_precond = [&](const MatrixXd& in, MatrixXd& out) {
     out = in;
     if (!use_pc) return;
-    MatrixXd T = factors->U.transpose() * in;
-    T.array().colwise() *= pc_scale.array();
-    out.noalias() += factors->U * T;
+    MatrixXd T = pc_U->transpose() * in;
+    out.noalias() -= *pc_U * T;
+    T.array().colwise() *= pc_weight.array();
+    out.noalias() += *pc_U * T;
   };
 
   Alpha.setZero();
@@ -303,44 +409,72 @@ inline PcgResult nystrom_pcg_solve_batched(KernelType kt, const double* X, Index
   PcgResult res;
   res.col_iters.assign(static_cast<std::size_t>(num_rhs), 0);
   res.col_rel_residual.assign(static_cast<std::size_t>(num_rhs), 0.0);
+  res.col_status.assign(static_cast<std::size_t>(num_rhs), PcgStatus::MaxIters);
   bool any_active = false;
   for (Index j = 0; j < num_rhs; ++j) {
+    const std::size_t js = static_cast<std::size_t>(j);
     if (b_norm(j) > 0.0) {
-      active[static_cast<std::size_t>(j)] = 1;
-      res.col_rel_residual[static_cast<std::size_t>(j)] = 1.0;
+      active[js] = 1;
+      res.col_rel_residual[js] = 1.0;
       any_active = true;
+    } else {
+      res.col_status[js] = PcgStatus::ZeroRhs;
     }
   }
-  if (!any_active) return res;
+  if (!any_active) {
+    res.status = PcgStatus::ZeroRhs;
+    return res;
+  }
 
   apply_precond(R, Z);
-  P = Z;
   VectorXd rz_old = (R.array() * Z.array()).colwise().sum().transpose();
+  // Very ill-conditioned projections can lose positivity through cancellation. Restart
+  // with identity before the first iteration, including non-finite / nonpositive rz.
+  bool unsafe_pc = use_pc && pc_weight.minCoeff() < 32 * std::numeric_limits<double>::epsilon();
+  for (Index j = 0; j < num_rhs; ++j)
+    if (b_norm(j) > 0.0 && (!(rz_old(j) > 0.0) || !std::isfinite(rz_old(j)))) unsafe_pc = true;
+  if (unsafe_pc) {
+    use_pc = false;
+    Z = R;
+    rz_old = R.colwise().squaredNorm().transpose();
+  }
+  P = Z;
   const VectorXd rz_init = rz_old.cwiseAbs();
   res.rel_residual = 1.0;
 
   for (int it = 1; it <= max_iters; ++it) {
     any_active = false;
     for (Index j = 0; j < num_rhs; ++j) {
-      auto& a = active[static_cast<std::size_t>(j)];
-      if (a && (rz_init(j) == 0.0 || std::abs(rz_old(j)) <= 1e-30 * rz_init(j))) a = 0;
+      const std::size_t js = static_cast<std::size_t>(j);
+      auto& a = active[js];
+      if (a && (!std::isfinite(rz_old(j)) || !(rz_old(j) > 0.0) || rz_old(j) <= 1e-30 * rz_init(j))) {
+        a = 0;
+        res.col_status[js] = PcgStatus::Breakdown;
+      }
       if (a) any_active = true;
     }
     if (!any_active) break;
 
-    implicit_kernel_matmul(kt, X, n, X, n, d, gamma, P, Ap, k_tile, false);
+    work.matmul(P, Ap, k_tile);
     Ap.noalias() += lambda * P;
     const VectorXd pAp = (P.array() * Ap.array()).colwise().sum().transpose();
 
     any_active = false;
     for (Index j = 0; j < num_rhs; ++j) {
-      auto& a = active[static_cast<std::size_t>(j)];
+      const std::size_t js = static_cast<std::size_t>(j);
+      auto& a = active[js];
       if (!a) continue;
       if (!(pAp(j) > 0.0) || !std::isfinite(pAp(j))) {  // operator-scale invariant breakdown test
         a = 0;
+        res.col_status[js] = PcgStatus::Breakdown;
         continue;
       }
       const double step = rz_old(j) / pAp(j);
+      if (!std::isfinite(step)) {
+        a = 0;
+        res.col_status[js] = PcgStatus::Breakdown;
+        continue;
+      }
       Alpha.col(j).noalias() += step * P.col(j);
       R.col(j).noalias() -= step * Ap.col(j);
       any_active = true;
@@ -354,9 +488,16 @@ inline PcgResult nystrom_pcg_solve_batched(KernelType kt, const double* X, Index
       const std::size_t js = static_cast<std::size_t>(j);
       if (b_norm(j) > 0.0) {
         if (active[js]) {
-          res.col_rel_residual[js] = R.col(j).norm();  // already relative (normalized RHS)
+          const double rel = R.col(j).norm();  // already relative (normalized RHS)
+          res.col_rel_residual[js] = rel;
           res.col_iters[js] = it;
-          if (res.col_rel_residual[js] <= tol) active[js] = 0;
+          if (!std::isfinite(rel)) {
+            active[js] = 0;
+            res.col_status[js] = PcgStatus::Breakdown;
+          } else if (rel <= tol) {
+            active[js] = 0;
+            res.col_status[js] = PcgStatus::Converged;
+          }
         }
       }
       max_rel = std::max(max_rel, res.col_rel_residual[js]);
@@ -374,7 +515,43 @@ inline PcgResult nystrom_pcg_solve_batched(KernelType kt, const double* X, Index
       rz_old(j) = rz_new(j);
     }
   }
+
+  for (Index j = 0; j < num_rhs; ++j) {
+    const std::size_t js = static_cast<std::size_t>(j);
+    if (active[js] && res.col_rel_residual[js] <= tol) {
+      res.col_status[js] = PcgStatus::Converged;
+    }
+  }
+  bool any_breakdown = false;
+  bool any_max_iters = false;
+  bool all_zero = true;
+  for (Index j = 0; j < num_rhs; ++j) {
+    const PcgStatus st = res.col_status[static_cast<std::size_t>(j)];
+    if (st == PcgStatus::Breakdown) any_breakdown = true;
+    else if (st == PcgStatus::MaxIters) any_max_iters = true;
+    if (st != PcgStatus::ZeroRhs) all_zero = false;
+  }
+  if (any_breakdown) res.status = PcgStatus::Breakdown;
+  else if (any_max_iters) res.status = PcgStatus::MaxIters;
+  else if (all_zero) res.status = PcgStatus::ZeroRhs;
+  else res.status = PcgStatus::Converged;
   return res;
+}
+
+}  // namespace detail
+
+// Backward-compatible owning-factor entry point; bindings use the internal view directly.
+inline PcgResult nystrom_pcg_solve_batched(KernelType kt, const double* X, Index n, Index d,
+                                           double gamma, double lambda,
+                                           const Eigen::Ref<const MatrixXd>& B,
+                                           Eigen::Ref<MatrixXd> Alpha,
+                                           const NystromFactors* factors = nullptr,
+                                           double tol = 1e-8, int max_iters = 200,
+                                           Index k_tile = 1024) {
+  std::optional<detail::NystromFactorView> view;
+  if (factors) view.emplace(*factors);
+  return detail::nystrom_pcg_solve_view(kt, X, n, d, gamma, lambda, B, Alpha,
+                                      view ? &*view : nullptr, tol, max_iters, k_tile);
 }
 
 // Single-RHS Nystrom-PCG (identical iteration to the batched solver with num_rhs == 1).

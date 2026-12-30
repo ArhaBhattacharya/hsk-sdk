@@ -1,17 +1,16 @@
-"""Low-rank engine: CountSketch + SRHT hybrid (HMT-style), native or pure-NumPy backend.
+"""Low-rank engine: CountSketch + SRHT hybrid and Pure SparseStack (HMT-style), native or pure-NumPy backend.
 
-NOT TESTED. The sandbox could not build the native module or install dependencies.
-
-* "native": the Eigen/C++ module `hsk_native`. Fast path. Sketch blobs are the HSK1 binary format,
+* "native": the Eigen/C++ module `hsk_native` (nanobind >= 3.1). Fast path. Sketch blobs use the
+            unified 96-byte HSK2 binary format (with read-only 88-byte HSK1 auto-detection),
             byte-compatible with the C++ SDK and the DuckDB extension (hsk_sketch_agg / _merge / _svd).
-* "numpy" : pure NumPy/SciPy port of the same algorithm. Same API, but its RNG differs from C++, so
-            it cannot read or write HSK1 blobs (to_bytes / from_bytes raise NotImplementedError).
+* "numpy" : pure NumPy/SciPy port of the same algorithm. Same API, but its HybridSketch RNG differs
+            from C++, so it cannot read or write binary blobs (to_bytes / from_bytes raise NotImplementedError).
 Force a backend with env HSK_BACKEND=numpy|native.
 
 State layout is identical to C++ in both backends:  Yt = (A Omega)^T is (l x m),  W = Psi A is (s x n).
 
 Persistence:
-* to_bytes() / from_bytes(): HSK1 blob, raw buffer. The old .npz path is gone.
+* to_bytes() / from_bytes(): 96-byte HSK2 blob, raw buffer (reads legacy 88-byte HSK1 transparently).
 * create_memmap() / open_memmap(): Yt and W live in Fortran-ordered np.memmap files that the native
   sketch mutates in place, with no serialization. Durability is the OS page cache plus flush(); a
   crash mid-update can leave a partially applied entry. Take periodic to_bytes() snapshots if you
@@ -47,7 +46,8 @@ if _forced != "numpy":
         raise ImportError("HSK_BACKEND=native but hsk_native is not built")
 
 BACKEND = "native" if _native is not None else "numpy"
-HEADER_BYTES = 88
+HEADER_BYTES = 96
+HEADER_BYTES_V1 = 88
 
 _U64 = np.uint64
 _SQRT_2_OVER_PI = math.sqrt(2.0 / math.pi)
@@ -213,7 +213,8 @@ class SketchSVDResult(_SketchSVDBase):
 
 
 __all__ = [
-    "BACKEND", "StreamingSketch", "RollingFactorStream", "SketchParams",
+    "BACKEND", "HEADER_BYTES", "HEADER_BYTES_V1",
+    "StreamingSketch", "RollingFactorStream", "SketchParams",
     "CertifiedSVDResult", "AdaptiveSVDResult", "SketchDiagnostics", "SketchSVDResult",
     "sketch_to_bytes", "sketch_from_bytes", "estimate_sketch_bytes",
     "rsvd_certified", "adaptive_rsvd", "recommend_topk", "HybridSketch",
@@ -455,6 +456,100 @@ class HybridSketch:
 
     def dense(self) -> np.ndarray:
         return self.rows(np.arange(self.n))
+
+
+class _SparseStackSketch:
+    """Pure-NumPy port of C++ hsk::SparseStackSketch (zeta in {4, 6}, bit-identical SplitMix64 hash)."""
+
+    def __init__(self, n: int, dim: int, zeta: int = 4, hash_seed: int = 1):
+        self.n, self.l = int(n), int(dim)
+        self.zeta = int(zeta)
+        if self.n < 1 or self.l < 1:
+            raise ValueError("SparseStackSketch: bad dims")
+        if self.zeta not in (4, 6):
+            raise ValueError("SparseStackSketch: zeta must be 4 or 6")
+        if self.l < self.zeta:
+            raise ValueError("SparseStackSketch: out_dim must be >= zeta")
+        self.hash_seed = _U64(int(hash_seed) & 0xFFFFFFFFFFFFFFFF)
+        self.scale = 1.0 / math.sqrt(self.zeta)
+        q, rem = divmod(self.l, self.zeta)
+        self.b = [q + (1 if t < rem else 0) for t in range(self.zeta)]
+        self.off = []
+        run = 0
+        for bt in self.b:
+            self.off.append(run)
+            run += bt
+
+    def locate(self, js: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        js_u = np.asarray(js, dtype=np.uint64)
+        cnt = js_u.shape[0]
+        idx = np.empty((cnt, self.zeta), dtype=np.int64)
+        sgn = np.empty((cnt, self.zeta), dtype=np.float64)
+        golden = _U64(0x9E3779B97F4A7C15)
+        with np.errstate(over="ignore"):
+            jg = js_u * golden
+            for p in range(self.zeta // 2):
+                w = _splitmix64(self.hash_seed ^ (jg + _U64(p)))
+                lo = w & _U64(0xFFFFFFFF)
+                hi = w >> _U64(32)
+                t0, t1 = 2 * p, 2 * p + 1
+                idx[:, t0] = self.off[t0] + ((lo * _U64(self.b[t0])) >> _U64(32)).astype(np.int64)
+                sgn[:, t0] = np.where((lo & _U64(1)) != 0, -self.scale, self.scale)
+                idx[:, t1] = self.off[t1] + ((hi * _U64(self.b[t1])) >> _U64(32)).astype(np.int64)
+                sgn[:, t1] = np.where((hi & _U64(1)) != 0, -self.scale, self.scale)
+        return idx, sgn
+
+    def rows(self, js: np.ndarray) -> np.ndarray:
+        idx, sgn = self.locate(js)
+        out = np.zeros((idx.shape[0], self.l), dtype=np.float64)
+        r_ix = np.arange(idx.shape[0])[:, None]
+        out[r_ix, idx] = sgn
+        return out
+
+    def apply(self, A) -> np.ndarray:
+        if A.shape[1] != self.n:
+            raise ValueError("SparseStackSketch::apply: A.shape[1] != n")
+        A_arr = A.toarray() if _is_scipy_sparse(A) else np.asarray(A, dtype=np.float64)
+        idx, sgn = self.locate(np.arange(self.n, dtype=np.int64))
+        out = np.zeros((A_arr.shape[0], self.l), dtype=np.float64)
+        for t in range(self.zeta):
+            for j in range(self.n):
+                out[:, idx[j, t]] += sgn[j, t] * A_arr[:, j]
+        return out
+
+    def apply_subblock_right(
+        self, D: np.ndarray, col_offset: int = 0, scale: float = 1.0, out: np.ndarray | None = None
+    ) -> np.ndarray:
+        bm, bn = D.shape
+        Yt_out = np.zeros((self.l, bm), dtype=np.float64, order="F") if out is None else out
+        if bm == 0 or bn == 0 or scale == 0.0:
+            return Yt_out
+        if col_offset < 0 or col_offset > self.n - bn:
+            raise IndexError("col_offset out of bounds")
+        idx, sgn = self.locate(np.arange(col_offset, col_offset + bn, dtype=np.int64))
+        D64 = np.asarray(D, dtype=np.float64)
+        for t in range(self.zeta):
+            w_t = sgn[:, t] * scale
+            for c in range(bn):
+                Yt_out[idx[c, t], :] += w_t[c] * D64[:, c]
+        return Yt_out
+
+    def apply_subblock_left(
+        self, D: np.ndarray, row_offset: int = 0, scale: float = 1.0, out: np.ndarray | None = None
+    ) -> np.ndarray:
+        bm, bn = D.shape
+        W_out = np.zeros((self.l, bn), dtype=np.float64, order="F") if out is None else out
+        if bm == 0 or bn == 0 or scale == 0.0:
+            return W_out
+        if row_offset < 0 or row_offset > self.n - bm:
+            raise IndexError("row_offset out of bounds")
+        idx, sgn = self.locate(np.arange(row_offset, row_offset + bm, dtype=np.int64))
+        D64 = np.asarray(D, dtype=np.float64)
+        for t in range(self.zeta):
+            w_t = sgn[:, t] * scale
+            for r in range(bm):
+                W_out[idx[r, t], :] += w_t[r] * D64[r, :]
+        return W_out
 
 
 # ----------------------------------------------------------------------------
@@ -1026,6 +1121,37 @@ class _LinearOpAdapter:
             yield r0, W_full[r0:r1]
 
 
+def _try_native_matrix_parts(A, shape: tuple[int, int] | None, caller: str):
+    """If `_native` is available and `A` is in-memory Dense or CSR, return ('dense', arr) or ('csr', m, n, ip, ix, data)."""
+    if _native is None:
+        return None
+    if isinstance(A, _LinearOpAdapter):
+        if A.kind == "dense":
+            return ("dense", A._dense)
+        if A.kind == "csr":
+            m, n = A.shape
+            ip, ix, data, _ = A._csr
+            return ("csr", m, n, ip, ix, data)
+        return None
+    if isinstance(A, spla.LinearOperator) or _is_callable_pair(A) or _is_chunk_iterable_candidate(A):
+        return None
+    if _is_scipy_sparse(A):
+        m, n = int(A.shape[0]), int(A.shape[1])
+        if m < 1 or n < 1:
+            raise ValueError(f"{caller}: m and n must be >= 1")
+        if shape is not None and (int(shape[0]), int(shape[1])) != (m, n):
+            raise ValueError(f"{caller}: shape {shape} does not match A.shape {(m, n)}")
+        ip, ix, data = _csr_arrays(A, m, n, caller=caller)
+        return ("csr", m, n, ip, ix, data)
+    arr = A if (isinstance(A, np.ndarray) and A.dtype in (np.float32, np.float64)) else np.asarray(A, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 1:
+        raise ValueError(f"{caller}: expected a non-empty 2-D array")
+    m, n = int(arr.shape[0]), int(arr.shape[1])
+    if shape is not None and (int(shape[0]), int(shape[1])) != (m, n):
+        raise ValueError(f"{caller}: shape {shape} does not match A.shape {(m, n)}")
+    return ("dense", arr)
+
+
 def residual_norm_estimate(
     A,
     Q: np.ndarray,
@@ -1036,11 +1162,23 @@ def residual_norm_estimate(
     right: bool = False,
 ) -> float:
     """With prob >= 1-10^-r:  ||A - QQ^T A||_2 <= this  (HMT eq. 4.3)."""
+    r_int = int(r)
+    sd = int(seed)
+    if not (0 <= sd < 2**64):
+        raise ValueError("residual_norm_estimate: seed must be in [0, 2**64)")
+    parts = _try_native_matrix_parts(A, shape, "residual_norm_estimate")
+    if parts is not None:
+        Q_arg = None if Q is None else np.asarray(Q, dtype=np.float64)
+        if parts[0] == "dense":
+            return float(_native.residual_norm_estimate_dense(parts[1], Q_arg, r_int, sd, bool(right)))
+        _, m, n, ip, ix, data = parts
+        return float(_native.residual_norm_estimate_csr(m, n, ip, ix, data, Q_arg, r_int, sd, bool(right)))
+
     op = A if isinstance(A, _LinearOpAdapter) else _LinearOpAdapter(A, shape=shape, caller="residual_norm_estimate")
     m, n = op.shape
-    if m == 0 or n == 0 or r <= 0:
+    if m == 0 or n == 0 or r_int <= 0:
         return 0.0
-    G = fill_gaussian_splitmix64(n * int(r), seed).reshape((n, int(r)), order="F")
+    G = fill_gaussian_splitmix64(n * r_int, sd).reshape((n, r_int), order="F")
     if right:
         if Q is not None and Q.size > 0:
             G = G - Q @ (Q.T @ G)
@@ -1059,17 +1197,28 @@ def spectral_norm_estimate(
     *,
     shape: tuple[int, int] | None = None,
 ) -> float:
+    it = int(iters)
+    sd = int(seed)
+    if not (0 <= sd < 2**64):
+        raise ValueError("spectral_norm_estimate: seed must be in [0, 2**64)")
+    parts = _try_native_matrix_parts(A, shape, "spectral_norm_estimate")
+    if parts is not None:
+        if parts[0] == "dense":
+            return float(_native.spectral_norm_estimate_dense(parts[1], it, sd))
+        _, m, n, ip, ix, data = parts
+        return float(_native.spectral_norm_estimate_csr(m, n, ip, ix, data, it, sd))
+
     op = A if isinstance(A, _LinearOpAdapter) else _LinearOpAdapter(A, shape=shape, caller="spectral_norm_estimate")
     m, n = op.shape
-    if m == 0 or n == 0 or iters <= 0:
+    if m == 0 or n == 0 or it <= 0:
         return 0.0
-    x = fill_gaussian_splitmix64(n, seed)
+    x = fill_gaussian_splitmix64(n, sd)
     xn = float(np.linalg.norm(x))
     if xn == 0.0:
         return 0.0
     x /= xn
     sigma = 0.0
-    for _ in range(iters):
+    for _ in range(it):
         z = op.rmatvec(op.matvec(x))
         nz = float(np.linalg.norm(z))
         if nz == 0.0:
@@ -1087,25 +1236,55 @@ def residual_spectral_estimate(
     *,
     shape: tuple[int, int] | None = None,
     right: bool = False,
+    col_mean: np.ndarray | None = None,
 ) -> float:
     """Power-iteration estimate of ||(I - QQ^T) A||_2 (tight in practice, no guarantee)."""
+    it = int(iters)
+    sd = int(seed)
+    if not (0 <= sd < 2**64):
+        raise ValueError("residual_spectral_estimate: seed must be in [0, 2**64)")
+    if col_mean is not None and not right:
+        raise ValueError("residual_spectral_estimate: col_mean is only supported with right=True")
+    parts = _try_native_matrix_parts(A, shape, "residual_spectral_estimate")
+    if parts is not None:
+        Q_arg = None if Q is None else np.asarray(Q, dtype=np.float64)
+        cm_arg = None if col_mean is None else np.asarray(col_mean, dtype=np.float64)
+        if parts[0] == "dense":
+            return float(
+                _native.residual_spectral_estimate_dense(parts[1], Q_arg, it, sd, bool(right), cm_arg)
+            )
+        _, m, n, ip, ix, data = parts
+        return float(
+            _native.residual_spectral_estimate_csr(
+                m, n, ip, ix, data, Q_arg, it, sd, bool(right), cm_arg
+            )
+        )
+
     op = A if isinstance(A, _LinearOpAdapter) else _LinearOpAdapter(A, shape=shape, caller="residual_spectral_estimate")
     m, n = op.shape
-    if m == 0 or n == 0 or iters <= 0:
+    if col_mean is not None:
+        cm = np.asarray(col_mean, dtype=np.float64)
+        if cm.ndim != 1 or cm.shape[0] != n or not np.isfinite(cm).all():
+            raise ValueError("residual_spectral_estimate: col_mean must be finite 1-D of length n")
+        op = _make_centered_np_linop(op, cm)
+    if m == 0 or n == 0 or it <= 0:
         return 0.0
-    x = fill_gaussian_splitmix64(n, seed)
+    x = fill_gaussian_splitmix64(n, sd)
+    if right and Q is not None and Q.size > 0:
+        for _ in range(2):
+            x = x - Q @ (Q.T @ x)
     xn = float(np.linalg.norm(x))
     if xn == 0.0:
         return 0.0
     x /= xn
     sigma = 0.0
-    for _ in range(iters):
+    for _ in range(it):
         if right:
-            x_p = x - Q @ (Q.T @ x) if (Q is not None and Q.size > 0) else x
-            y = op.matvec(x_p)
+            y = op.matvec(x)
             z = op.rmatvec(y)
             if Q is not None and Q.size > 0:
-                z = z - Q @ (Q.T @ z)
+                for _ in range(2):
+                    z = z - Q @ (Q.T @ z)
         else:
             y = op.matvec(x)
             if Q is not None and Q.size > 0:
@@ -1130,6 +1309,11 @@ def _fill_test_matrix_cols(
         sc = 1.0 / math.sqrt(cols)
         return fill_rademacher_splitmix64(n * cols, seed, sc).reshape((n, cols), order="F")
     if test_matrix == "hsk":
+        if _native is not None:
+            return np.asarray(
+                _native.fill_hsk_test_matrix(int(n), int(cols), float(c_factor), int(seed) & 0xFFFFFFFFFFFFFFFF),
+                dtype=np.float64,
+            )
         return HybridSketch(n, cols, c_factor, seed).dense()
     raise ValueError(f"test_matrix must be 'gaussian', 'rademacher', or 'hsk', got {test_matrix!r}")
 
@@ -1417,7 +1601,7 @@ def _block_krylov_tsqr(
 
 
 def _rsvd_certified_cuda(A, rank, oversample, power_iters, seed, method, compute_u, shape,
-                         tile_rows: int = 4096) -> CertifiedSVDResult:
+                         tile_rows: int = 4096, col_mean: np.ndarray | None = None) -> CertifiedSVDResult:
     """device='cuda': out-of-core pipelined Block Krylov over a 2-slot pinned ring buffer.
 
     Dense / SciPy-sparse in-memory inputs and re-readable row-block chunk iterables are supported.
@@ -1433,11 +1617,17 @@ def _rsvd_certified_cuda(A, rank, oversample, power_iters, seed, method, compute
     if not op.can_fused_ata:
         raise ValueError("rsvd_certified(device='cuda'): needs dense, CSR, or row-block chunk input")
     m, n = op.shape
+    cm = None if col_mean is None else np.asarray(col_mean, dtype=np.float64)
+    if cm is not None and (cm.ndim != 1 or cm.shape[0] != n or not np.isfinite(cm).all()):
+        raise ValueError("rsvd_certified: col_mean must be finite 1-D of length n")
     if op.kind in ("dense", "csr"):
         def fill(_t, r0, rows):
             if op.kind == "dense":
-                return np.ascontiguousarray(op._dense[r0:r0 + rows], dtype=np.float64)
-            return op._csr[3][r0:r0 + rows].toarray().astype(np.float64, copy=False)
+                tile = np.ascontiguousarray(op._dense[r0:r0 + rows], dtype=np.float64)
+                if cm is not None:
+                    tile = tile - cm[None, :]
+                return tile
+            raise RuntimeError("CUDA extension lacks the native CSR Block Krylov entry point")
     else:
         def fill(_t, r0, rows):
             out = np.empty((rows, n), dtype=np.float64)
@@ -1451,13 +1641,110 @@ def _rsvd_certified_cuda(A, rank, oversample, power_iters, seed, method, compute
                 pos += bm
                 if pos >= r0 + rows:
                     break
+            if cm is not None:
+                out -= cm[None, :]
             return out
-    U, S, V = cuda.pipelined_block_krylov_stream(
-        m, n, int(min(tile_rows, m)), fill, rank, oversample, power_iters, method, seed, bool(compute_u))
+    if op.kind == "csr":
+        if not hasattr(cuda, "pipelined_block_krylov_csr"):
+            raise RuntimeError("CUDA extension lacks the native CSR Block Krylov entry point")
+        # Canonicalize duplicate column entries before native staging. This preserves
+        # SciPy CSR's summed-duplicate semantics while keeping the input sparse.
+        csr_native = op._csr[3].copy()
+        if not csr_native.has_canonical_format:
+            csr_native.sum_duplicates()
+        ip, ix, data = _csr_arrays(csr_native, m, n, caller="rsvd_certified")
+        U, S, V = cuda.pipelined_block_krylov_csr(
+            m, n, ip, ix, data, rank, oversample, power_iters, method, seed,
+            bool(compute_u), int(min(tile_rows, m)), cm)
+    else:
+        U, S, V = cuda.pipelined_block_krylov_stream(
+            m, n, int(min(tile_rows, m)), fill, rank, oversample, power_iters, method, seed, bool(compute_u))
     U = None if U is None else np.asarray(U)
     S, V = np.asarray(S), np.asarray(V)
-    cert = residual_norm_estimate(op, U) if compute_u else residual_norm_estimate(op, V, right=True)
+    cert_op = _make_centered_np_linop(op, cm) if cm is not None else op
+    cert = residual_norm_estimate(cert_op, U) if compute_u else residual_norm_estimate(cert_op, V, right=True)
     return CertifiedSVDResult(U, S, V, float(cert))
+
+
+def _make_centered_np_linop(op: _LinearOpAdapter, cm: np.ndarray) -> _LinearOpAdapter:
+    """Cancellation-safe pure-NumPy adapter for (A - 1 * cm^T) without densifying sparse A."""
+    m, n = op.shape
+    if op.kind == "dense":
+        arr = op._dense
+
+        def _mv_dense(B):
+            B_arr = np.asarray(B, dtype=np.float64)
+            is_1d = B_arr.ndim == 1
+            B2 = B_arr[:, None] if is_1d else B_arr
+            out = np.empty((m, B2.shape[1]), dtype=np.float64)
+            for r0 in range(0, m, 256):
+                r1 = min(m, r0 + 256)
+                sub = np.asarray(arr[r0:r1], dtype=np.float64) - cm[None, :]
+                out[r0:r1] = sub @ B2
+            return out[:, 0] if is_1d else out
+
+        def _rmv_dense(W):
+            W_arr = np.asarray(W, dtype=np.float64)
+            is_1d = W_arr.ndim == 1
+            W2 = W_arr[:, None] if is_1d else W_arr
+            out = np.zeros((n, W2.shape[1]), dtype=np.float64)
+            for r0 in range(0, m, 256):
+                r1 = min(m, r0 + 256)
+                sub = np.asarray(arr[r0:r1], dtype=np.float64) - cm[None, :]
+                out += sub.T @ W2[r0:r1]
+            return out[:, 0] if is_1d else out
+
+        lo = spla.LinearOperator((m, n), matvec=_mv_dense, rmatvec=_rmv_dense,
+                                 matmat=_mv_dense, rmatmat=_rmv_dense, dtype=np.float64)
+        return _LinearOpAdapter(lo, shape=(m, n), caller=op.caller)
+
+    if op.kind == "csr":
+        ip, ix, data, _ = op._csr
+        data64 = np.asarray(data, dtype=np.float64)
+        mu_hit = cm[ix]
+        A_diff = sp.csr_matrix((data64 - mu_hit, ix, ip), shape=(m, n), copy=False)
+        A_mu = sp.csr_matrix((mu_hit, ix, ip), shape=(m, n), copy=False)
+
+        def _mv_csr(B):
+            B_arr = np.asarray(B, dtype=np.float64)
+            is_1d = B_arr.ndim == 1
+            B2 = B_arr[:, None] if is_1d else B_arr
+            muB = cm @ B2  # (k,)
+            out = np.asarray(A_diff @ B2, dtype=np.float64) - (muB[None, :] - np.asarray(A_mu @ B2, dtype=np.float64))
+            return out[:, 0] if is_1d else out
+
+        A_one = sp.csr_matrix((np.ones_like(data64), ix, ip), shape=(m, n), copy=False)
+
+        def _rmv_csr(W):
+            W_arr = np.asarray(W, dtype=np.float64)
+            is_1d = W_arr.ndim == 1
+            W2 = W_arr[:, None] if is_1d else W_arr
+            w_total = W2.sum(axis=0)  # (k,)
+            w_hit = np.asarray(A_one.T @ W2, dtype=np.float64)
+            out = np.asarray(A_diff.T @ W2, dtype=np.float64) - cm[:, None] * (w_total[None, :] - w_hit)
+            return out[:, 0] if is_1d else out
+
+        lo = spla.LinearOperator((m, n), matvec=_mv_csr, rmatvec=_rmv_csr,
+                                 matmat=_mv_csr, rmatmat=_rmv_csr, dtype=np.float64)
+        return _LinearOpAdapter(lo, shape=(m, n), caller=op.caller)
+
+    def _mv_gen(B):
+        B_arr = np.asarray(B, dtype=np.float64)
+        is_1d = B_arr.ndim == 1
+        B2 = B_arr[:, None] if is_1d else B_arr
+        out = op.matmat(B2) - (cm @ B2)[None, :]
+        return out[:, 0] if is_1d else out
+
+    def _rmv_gen(W):
+        W_arr = np.asarray(W, dtype=np.float64)
+        is_1d = W_arr.ndim == 1
+        W2 = W_arr[:, None] if is_1d else W_arr
+        out = op.rmatmat(W2) - cm[:, None] * W2.sum(axis=0)[None, :]
+        return out[:, 0] if is_1d else out
+
+    lo = spla.LinearOperator((m, n), matvec=_mv_gen, rmatvec=_rmv_gen,
+                             matmat=_mv_gen, rmatmat=_rmv_gen, dtype=np.float64)
+    return _LinearOpAdapter(lo, shape=(m, n), caller=op.caller)
 
 
 def rsvd_certified(
@@ -1474,11 +1761,21 @@ def rsvd_certified(
     shape: tuple[int, int] | None = None,
     compute_u: bool = True,
     device: Literal["cpu", "cuda"] = "cpu",
+    col_mean: np.ndarray | None = None,
 ) -> CertifiedSVDResult:
     """Certified multi-pass randomized SVD (Block Krylov / Subspace + Streaming TSQR)."""
     _check_device(device)
     if device == "cuda":
-        return _rsvd_certified_cuda(A, rank, oversample, power_iters, seed, method, compute_u, shape)
+        if init_sketch is not None:
+            raise ValueError("rsvd_certified(device='cuda'): init_sketch is not supported on CUDA")
+        if test_matrix != "gaussian":
+            raise ValueError(
+                f"rsvd_certified(device='cuda'): only test_matrix='gaussian' is supported, got {test_matrix!r}"
+            )
+        if float(c_factor) != 8.0 and test_matrix != "gaussian":
+            raise ValueError("rsvd_certified(device='cuda'): non-default c_factor is not supported on CUDA")
+        return _rsvd_certified_cuda(A, rank, oversample, power_iters, seed, method, compute_u, shape,
+                                    col_mean=col_mean)
     rank = int(rank)
     oversample = int(oversample)
     power_iters = int(power_iters)
@@ -1503,6 +1800,14 @@ def rsvd_certified(
     if init_sketch is not None and not isinstance(init_sketch, _StreamingBase):
         raise TypeError("rsvd_certified: init_sketch must be a StreamingSketch instance")
 
+    cm_vec: np.ndarray | None = None
+    if col_mean is not None:
+        cm_vec = np.asarray(col_mean, dtype=np.float64)
+        if cm_vec.ndim != 1:
+            raise ValueError("rsvd_certified: col_mean must be a 1-D array")
+        if not np.isfinite(cm_vec).all():
+            raise ValueError("rsvd_certified: col_mean must be finite")
+
     # Fast native dispatch for in-memory CSR and Dense inputs
     if not isinstance(A, _LinearOpAdapter) and not isinstance(A, spla.LinearOperator) and not _is_callable_pair(A) and not _is_chunk_iterable_candidate(A):
         if _is_scipy_sparse(A):
@@ -1511,6 +1816,8 @@ def rsvd_certified(
                 raise ValueError("rsvd_certified: m and n must be >= 1")
             if shape is not None and (int(shape[0]), int(shape[1])) != (m, n):
                 raise ValueError(f"rsvd_certified: shape {shape} does not match A.shape {(m, n)}")
+            if cm_vec is not None and cm_vec.shape[0] != n:
+                raise ValueError(f"rsvd_certified: col_mean length {cm_vec.shape[0]} != n ({n})")
             seed_V = None
             if init_sketch is not None:
                 if (init_sketch.p.m, init_sketch.p.n) != (m, n):
@@ -1522,7 +1829,7 @@ def rsvd_certified(
                 ip, ix, data = _csr_arrays(A, m, n, caller="rsvd_certified")
                 U, S, V, cert = _native.block_krylov_csr(
                     m, n, ip, ix, data, rank, oversample, power_iters,
-                    method, test_matrix, c_factor, seed, compute_u, seed_V,
+                    method, test_matrix, c_factor, seed, compute_u, seed_V, cm_vec,
                 )
                 return CertifiedSVDResult(U, S, V, float(cert))
         else:
@@ -1532,6 +1839,8 @@ def rsvd_certified(
             m, n = int(arr.shape[0]), int(arr.shape[1])
             if shape is not None and (int(shape[0]), int(shape[1])) != (m, n):
                 raise ValueError(f"rsvd_certified: shape {shape} does not match A.shape {(m, n)}")
+            if cm_vec is not None and cm_vec.shape[0] != n:
+                raise ValueError(f"rsvd_certified: col_mean length {cm_vec.shape[0]} != n ({n})")
             if init_sketch is not None and (init_sketch.p.m, init_sketch.p.n) != (m, n):
                 raise ValueError("rsvd_certified: init_sketch shape does not match A")
             if _native is not None:
@@ -1542,7 +1851,7 @@ def rsvd_certified(
                     seed_V = init_sketch.finalize(k0).V
                 U, S, V, cert = _native.block_krylov_dense(
                     arr, rank, oversample, power_iters,
-                    method, test_matrix, c_factor, seed, compute_u, seed_V,
+                    method, test_matrix, c_factor, seed, compute_u, seed_V, cm_vec,
                 )
                 return CertifiedSVDResult(U, S, V, float(cert))
             # Pure-NumPy / SciPy exact thin-SVD crossover for in-memory dense arrays
@@ -1553,9 +1862,10 @@ def rsvd_certified(
                     for c0 in range(0, n, 512):
                         if not np.isfinite(arr[r0:r1, c0:min(n, c0 + 512)]).all():
                             raise ValueError("rsvd_certified: non-finite values")
-                U_full, S_full, Vt_full = sla.svd(
-                    np.asarray(arr, dtype=np.float64), full_matrices=False, check_finite=False
-                )
+                A64 = np.array(arr, dtype=np.float64, copy=True)
+                if cm_vec is not None:
+                    A64 -= cm_vec[None, :]
+                U_full, S_full, Vt_full = sla.svd(A64, full_matrices=False, check_finite=False)
                 k_eff = min(rank, min_mn)
                 cert = float(S_full[k_eff]) if k_eff < len(S_full) else 0.0
                 U_out = U_full[:, :k_eff] if compute_u else None
@@ -1564,6 +1874,10 @@ def rsvd_certified(
 
     op = A if isinstance(A, _LinearOpAdapter) else _LinearOpAdapter(A, shape=shape, caller="rsvd_certified")
     m, n = op.shape
+    if cm_vec is not None:
+        if cm_vec.shape[0] != n:
+            raise ValueError(f"rsvd_certified: col_mean length {cm_vec.shape[0]} != n ({n})")
+        op = _make_centered_np_linop(op, cm_vec)
     seed_V = None
     if init_sketch is not None:
         if (init_sketch.p.m, init_sketch.p.n) != (m, n):
@@ -1658,25 +1972,73 @@ def adaptive_rsvd(
 # Streaming sketches (single pass, turnstile, mergeable)
 # ----------------------------------------------------------------------------
 class _Params:
-    def __init__(self, m, n, rank, oversample=10, core_factor=4.0, c_factor=8.0, seed=0xC0FFEE):
+    def __init__(
+        self,
+        m,
+        n,
+        rank,
+        oversample=10,
+        core_factor=4.0,
+        c_factor=8.0,
+        seed=0xC0FFEE,
+        *,
+        sketch_family: Literal["hybrid", "sparsestack"] = "hybrid",
+        zeta_omega: int = 4,
+        zeta_psi: int = 4,
+    ):
         self.m, self.n, self.rank = int(m), int(n), int(rank)
         self.oversample, self.core_factor = int(oversample), float(core_factor)
-        self.c_factor, self.seed = float(c_factor), int(seed)
+        self.seed = int(seed)
+        if sketch_family not in ("hybrid", "sparsestack"):
+            raise ValueError(f"sketch_family must be 'hybrid' or 'sparsestack', got {sketch_family!r}")
+        self.sketch_family: Literal["hybrid", "sparsestack"] = sketch_family
         if min(self.m, self.n, self.rank) < 1 or self.oversample < 0:
             raise ValueError("m, n, rank must be >= 1 and oversample >= 0")
         if not (1.0 <= self.core_factor <= 16.0):
             raise ValueError("core_factor must be in [1, 16]")
-        if not (2.0 <= self.c_factor <= 64.0):
-            raise ValueError("c_factor must be in [2, 64]")
         if not 0 <= self.seed < 2**64:
             raise ValueError("seed must be in [0, 2**64)")
         # same derivation as hsk::detail::make_dims
         self.l = min(self.rank + self.oversample, self.m, self.n)
         self.s = min(self.m, max(self.l, int(math.ceil(self.core_factor * self.l))))
+        if self.sketch_family == "hybrid":
+            self.c_factor = float(c_factor)
+            if not (2.0 <= self.c_factor <= 64.0):
+                raise ValueError("c_factor must be in [2, 64]")
+            self.zeta_omega = 0
+            self.zeta_psi = 0
+        else:
+            zo, zp = int(zeta_omega), int(zeta_psi)
+            if zo not in (4, 6) or zp not in (4, 6):
+                raise ValueError("PureSparseStack zeta_omega and zeta_psi must be 4 or 6")
+            if self.l < zo or self.s < zp:
+                raise ValueError("PureSparseStack requires l >= zeta_omega and s >= zeta_psi")
+            self.c_factor = 0.0
+            self.zeta_omega = zo
+            self.zeta_psi = zp
 
     def as_dict(self):
-        return dict(m=self.m, n=self.n, rank=self.rank, oversample=self.oversample,
-                    core_factor=self.core_factor, c_factor=self.c_factor, seed=self.seed)
+        if self.sketch_family == "sparsestack":
+            return dict(
+                m=self.m,
+                n=self.n,
+                rank=self.rank,
+                oversample=self.oversample,
+                core_factor=self.core_factor,
+                seed=self.seed,
+                sketch_family="sparsestack",
+                zeta_omega=self.zeta_omega,
+                zeta_psi=self.zeta_psi,
+            )
+        return dict(
+            m=self.m,
+            n=self.n,
+            rank=self.rank,
+            oversample=self.oversample,
+            core_factor=self.core_factor,
+            c_factor=self.c_factor,
+            seed=self.seed,
+        )
 
     @property
     def state_bytes(self) -> int:  # Yt + W payload
@@ -1781,10 +2143,27 @@ class _StreamingBase:
         return self._last_diagnostics
 
     @classmethod
-    def create_memmap(cls, path, m, n, rank, oversample=10, core_factor=4.0, c_factor=8.0,
-                      seed=0xC0FFEE, *, overwrite=False):
+    def create_memmap(
+        cls,
+        path,
+        m,
+        n,
+        rank,
+        oversample=10,
+        core_factor=4.0,
+        c_factor=8.0,
+        seed=0xC0FFEE,
+        *,
+        overwrite=False,
+        sketch_family: Literal["hybrid", "sparsestack"] = "hybrid",
+        zeta_omega: int = 4,
+        zeta_psi: int = 4,
+    ):
         """Create a zeroed, disk-backed sketch. Files: <path>.yt.f64, <path>.w.f64, <path>.hsk.json."""
-        p = _Params(m, n, rank, oversample, core_factor, c_factor, seed)
+        p = _Params(
+            m, n, rank, oversample, core_factor, c_factor, seed,
+            sketch_family=sketch_family, zeta_omega=zeta_omega, zeta_psi=zeta_psi,
+        )
         yt_p, w_p, meta_p = _mmap_paths(path)
         if not overwrite:
             for f in (yt_p, w_p, meta_p):
@@ -1841,13 +2220,36 @@ def _rebuild_native_streaming(blob: bytes, last_diag: SketchDiagnostics | None):
 
 
 class _NativeStreaming(_StreamingBase):
-    def __init__(self, m, n, rank, oversample=10, core_factor=4.0, c_factor=8.0, seed=0xC0FFEE,
-                 *, yt=None, w=None, device: Literal["cpu", "cuda"] = "cpu"):
+    def __init__(
+        self,
+        m,
+        n,
+        rank,
+        oversample=10,
+        core_factor=4.0,
+        c_factor=8.0,
+        seed=0xC0FFEE,
+        *,
+        yt=None,
+        w=None,
+        device: Literal["cpu", "cuda"] = "cpu",
+        sketch_family: Literal["hybrid", "sparsestack"] = "hybrid",
+        zeta_omega: int = 4,
+        zeta_psi: int = 4,
+    ):
         self.device = _check_device(device)
-        self.p = _Params(m, n, rank, oversample, core_factor, c_factor, seed)
+        self.p = _Params(
+            m, n, rank, oversample, core_factor, c_factor, seed,
+            sketch_family=sketch_family, zeta_omega=zeta_omega, zeta_psi=zeta_psi,
+        )
         p = self.p
-        self.s_ = _native.StreamingLowRank(p.m, p.n, p.rank, p.oversample, p.core_factor,
-                                           p.c_factor, p.seed, yt, w)
+        cf = p.c_factor if p.sketch_family == "hybrid" else 8.0
+        zo = p.zeta_omega if p.sketch_family == "sparsestack" else 4
+        zp = p.zeta_psi if p.sketch_family == "sparsestack" else 4
+        self.s_ = _native.StreamingLowRank(
+            p.m, p.n, p.rank, p.oversample, p.core_factor, cf, p.seed, yt, w,
+            p.sketch_family, zo, zp,
+        )
         self._attached = tuple(a for a in (yt, w) if a is not None)
         self._last_diagnostics = None
 
@@ -1914,10 +2316,10 @@ class _NativeStreaming(_StreamingBase):
         return self.s_.w
 
     def set_state(self, yt, w):
-        self.s_.set_state(yt, w)
+        self.s_.set_state(np.asarray(yt, dtype=np.float64), np.asarray(w, dtype=np.float64))
         self._last_diagnostics = None
 
-    # ---- HSK1 binary buffers ----------------------------------------------
+    # ---- HSK2 binary buffers (reads legacy HSK1 transparently) -------------
     def to_bytes(self) -> bytes:
         return self.s_.serialize()
 
@@ -1942,7 +2344,14 @@ class _NativeStreaming(_StreamingBase):
         s = _native.StreamingLowRank.deserialize_from_buffer(data)
         self = cls.__new__(cls)
         self.device = "cpu"
-        self.p = _Params(s.m, s.n, s.rank, s.oversample, s.core_factor, s.c_factor, s.seed)
+        fam = getattr(s, "sketch_family", "hybrid")
+        if fam == "sparsestack":
+            self.p = _Params(
+                s.m, s.n, s.rank, s.oversample, s.core_factor, 8.0, s.seed,
+                sketch_family="sparsestack", zeta_omega=s.zeta_omega, zeta_psi=s.zeta_psi,
+            )
+        else:
+            self.p = _Params(s.m, s.n, s.rank, s.oversample, s.core_factor, s.c_factor, s.seed)
         self.s_ = s
         self._attached = ()
         self._last_diagnostics = None
@@ -1957,13 +2366,35 @@ class _NativeStreaming(_StreamingBase):
 
 
 class _NumpyStreaming(_StreamingBase):
-    def __init__(self, m, n, rank, oversample=10, core_factor=4.0, c_factor=8.0, seed=0xC0FFEE,
-                 *, yt=None, w=None, device: Literal["cpu", "cuda"] = "cpu"):
+    def __init__(
+        self,
+        m,
+        n,
+        rank,
+        oversample=10,
+        core_factor=4.0,
+        c_factor=8.0,
+        seed=0xC0FFEE,
+        *,
+        yt=None,
+        w=None,
+        device: Literal["cpu", "cuda"] = "cpu",
+        sketch_family: Literal["hybrid", "sparsestack"] = "hybrid",
+        zeta_omega: int = 4,
+        zeta_psi: int = 4,
+    ):
         self.device = _check_device(device)
-        self.p = _Params(m, n, rank, oversample, core_factor, c_factor, seed)
+        self.p = _Params(
+            m, n, rank, oversample, core_factor, c_factor, seed,
+            sketch_family=sketch_family, zeta_omega=zeta_omega, zeta_psi=zeta_psi,
+        )
         p = self.p
-        self.om = HybridSketch(p.n, p.l, p.c_factor, p.seed)
-        self.psi = HybridSketch(p.m, p.s, p.c_factor, p.seed ^ 0xA5A5A5A5DEADBEEF)
+        if p.sketch_family == "sparsestack":
+            self.om = _SparseStackSketch(p.n, p.l, p.zeta_omega, p.seed)
+            self.psi = _SparseStackSketch(p.m, p.s, p.zeta_psi, p.seed ^ 0xA5A5A5A5DEADBEEF)
+        else:
+            self.om = HybridSketch(p.n, p.l, p.c_factor, p.seed)
+            self.psi = HybridSketch(p.m, p.s, p.c_factor, p.seed ^ 0xA5A5A5A5DEADBEEF)
         self._last_diagnostics = None
         if (yt is None) != (w is None):
             raise ValueError("pass both yt and w, or neither")
@@ -2161,7 +2592,7 @@ class _NumpyStreaming(_StreamingBase):
         self._last_diagnostics = state.get("last_diagnostics")
 
     def _no_blob(self, *_a, **_k):
-        raise NotImplementedError("HSK1 blobs need the native backend (the NumPy RNG differs from C++)")
+        raise NotImplementedError("HSK2/HSK1 blobs need the native backend (the NumPy RNG differs from C++)")
 
     to_bytes = write_into = load_bytes = merge_bytes = _no_blob
 
@@ -2171,7 +2602,11 @@ class _NumpyStreaming(_StreamingBase):
 
     @classmethod
     def from_bytes(cls, data):
-        raise NotImplementedError("HSK1 blobs need the native backend (the NumPy RNG differs from C++)")
+        raise NotImplementedError("HSK2/HSK1 blobs need the native backend (the NumPy RNG differs from C++)")
+
+    @staticmethod
+    def inspect_bytes(data) -> dict:
+        raise NotImplementedError("HSK2/HSK1 blobs need the native backend")
 
 
 StreamingSketch = _NativeStreaming if _native is not None else _NumpyStreaming
@@ -2184,23 +2619,40 @@ def _rebuild_cuda_streaming(blob: bytes, last_diag: SketchDiagnostics | None):
 
 
 class _CudaStreaming(_StreamingBase):
-    """GPU-resident HSK1 sketch backed by ``hsk_cuda.GpuStreamingSketch`` (FP64 state on device).
+    """GPU-resident streaming sketch backed by ``hsk_cuda.GpuStreamingSketch`` (FP64 state on device).
 
-    Blobs are byte-compatible with the CPU native backend and DuckDB (same 88-byte HSK1 header,
-    same SplitMix64 test matrices); CPU <-> GPU sketches agree to floating-point rounding.
     Inputs may be host NumPy arrays or device arrays exposing ``__cuda_array_interface__``.
     """
 
-    def __init__(self, m, n, rank, oversample=10, core_factor=4.0, c_factor=8.0, seed=0xC0FFEE,
-                 *, yt=None, w=None, device: Literal["cpu", "cuda"] = "cuda"):
+    def __init__(
+        self,
+        m,
+        n,
+        rank,
+        oversample=10,
+        core_factor=4.0,
+        c_factor=8.0,
+        seed=0xC0FFEE,
+        *,
+        yt=None,
+        w=None,
+        device: Literal["cpu", "cuda"] = "cuda",
+        sketch_family: Literal["hybrid", "sparsestack"] = "hybrid",
+        zeta_omega: int = 4,
+        zeta_psi: int = 4,
+    ):
         if yt is not None or w is not None:
             raise ValueError("device='cuda' sketches do not support memmap-attached yt/w state")
         self._cuda = _get_cuda_module()
         self.device = "cuda"
-        self.p = _Params(m, n, rank, oversample, core_factor, c_factor, seed)
+        self.p = _Params(
+            m, n, rank, oversample, core_factor, c_factor, seed,
+            sketch_family=sketch_family, zeta_omega=zeta_omega, zeta_psi=zeta_psi,
+        )
         p = self.p
         self.s_ = self._cuda.GpuStreamingSketch(p.m, p.n, p.rank, p.oversample, p.core_factor,
-                                                p.c_factor, p.seed)
+                                                p.c_factor, p.seed, p.sketch_family,
+                                                p.zeta_omega, p.zeta_psi)
         self._attached = ()
         self._last_diagnostics = None
 
@@ -2286,15 +2738,19 @@ class _CudaStreaming(_StreamingBase):
         cpu.set_state(yt, w)
         self.load_bytes(cpu.to_bytes())
 
-    def finalize(self, k: int, *, rcond: float | None = None) -> SketchSVDResult:
+    def finalize(self, k: int, *, rcond: float | None = None,
+                 return_device: bool = False) -> SketchSVDResult:
         rc = None
         if rcond is not None:
             rc = float(rcond)
             if not math.isfinite(rc) or rc < 0.0:
                 raise ValueError("finalize: rcond must be finite and >= 0")
-        U, S, V, res_frob, cond_pq, eff_rcond, eff_rank = self.s_.finalize_with_diagnostics(int(k), rc)
+        U, S, V, res_frob, cond_pq, eff_rcond, eff_rank = self.s_.finalize_with_diagnostics(
+            int(k), rc, bool(return_device))
         diag = SketchDiagnostics(float(res_frob), float(cond_pq), float(eff_rcond), int(eff_rank))
         self._last_diagnostics = diag
+        if return_device:
+            return SketchSVDResult(U, S, V, diagnostics=diag)
         return SketchSVDResult(np.asarray(U), np.asarray(S), np.asarray(V), diagnostics=diag)
 
     @property
@@ -2331,7 +2787,13 @@ class _CudaStreaming(_StreamingBase):
         self = object.__new__(cls)
         self._cuda = cuda
         self.device = "cuda"
-        self.p = _Params(s.m, s.n, s.rank, s.oversample, s.core_factor, s.c_factor, s.seed)
+        family = getattr(s, "sketch_family", "hybrid")
+        self.p = _Params(
+            s.m, s.n, s.rank, s.oversample, s.core_factor, s.c_factor, s.seed,
+            sketch_family=family,
+            zeta_omega=getattr(s, "zeta_omega", 4),
+            zeta_psi=getattr(s, "zeta_psi", 4),
+        )
         self.s_ = s
         self._attached = ()
         self._last_diagnostics = None
@@ -2342,7 +2804,7 @@ class _CudaStreaming(_StreamingBase):
 
 
 def sketch_to_bytes(sk) -> bytes:
-    """HSK1 blob (raw binary; replaces the old .npz container)."""
+    """HSK2 blob (raw binary; 96-byte header)."""
     return sk.to_bytes()
 
 
@@ -2361,8 +2823,11 @@ def estimate_sketch_bytes(
     params: SketchParams | None = None,
     seed: int | None = None,
     blob: bool = False,
+    sketch_family: Literal["hybrid", "sparsestack"] = "hybrid",
+    zeta_omega: int = 4,
+    zeta_psi: int = 4,
 ) -> int:
-    """Bytes of sketch state, 8*(l*m + s*n). With blob=True add the 88-byte HSK1 header."""
+    """Bytes of sketch state, 8*(l*m + s*n). With blob=True add the 96-byte HSK2 header."""
     if seed is not None:
         sd = int(seed)
         if not (0 <= sd < 2**64):
@@ -2378,7 +2843,10 @@ def estimate_sketch_bytes(
     else:
         if m is None or n is None or rank is None:
             raise ValueError("m, n, and rank are required when params is not supplied")
-        p = _Params(m, n, rank, oversample, core_factor, c_factor, sd)
+        p = _Params(
+            m, n, rank, oversample, core_factor, c_factor, sd,
+            sketch_family=sketch_family, zeta_omega=zeta_omega, zeta_psi=zeta_psi,
+        )
     return p.state_bytes + (HEADER_BYTES if blob else 0)
 
 
@@ -2605,9 +3073,15 @@ class RollingFactorStream:
     def rebuild(self):
         """Recompute the sketch exactly from the retained window (removes accumulated rounding drift)."""
         self.sketch.clear()
-        for r, c, v in self._win:
-            if r.size:
-                self.sketch.update_coo(r, c, v)
+        non_empty = [b for b in self._win if b[0].size]
+        if len(non_empty) == 1:
+            r, c, v = non_empty[0]
+            self.sketch.update_coo(r, c, v)
+        elif len(non_empty) > 1:
+            all_r = np.concatenate([b[0] for b in non_empty])
+            all_c = np.concatenate([b[1] for b in non_empty])
+            all_v = np.concatenate([b[2] for b in non_empty])
+            self.sketch.update_coo(all_r, all_c, all_v)
         self._expired = 0
         self._version += 1
         self._basis = None

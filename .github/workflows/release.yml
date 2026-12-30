@@ -23,15 +23,25 @@ jobs:
         include:
           - os: ubuntu-latest
             experimental: false
+            artifact_name: wheels-ubuntu-latest
+            cibw_env_windows: CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=C:/eigen-src"
           - os: ubuntu-24.04-arm
             experimental: false
+            artifact_name: wheels-ubuntu-24.04-arm
+            cibw_env_windows: CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=C:/eigen-src"
           - os: windows-latest
             experimental: false
-          # Experimental in cibuildwheel (ARM64 Windows Python/wheel toolchain availability may vary):
+            artifact_name: wheels-windows-latest
+            cibw_env_windows: CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=C:/eigen-src" CC=clang-cl CXX=clang-cl CMAKE_GENERATOR=Ninja
+          # Experimental in cibuildwheel (isolated from PyPI publish pattern `wheels-*`):
           - os: windows-11-arm
             experimental: true
+            artifact_name: experimental-wheels-windows-arm64
+            cibw_env_windows: CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=C:/eigen-src"
           - os: macos-latest
             experimental: false
+            artifact_name: wheels-macos-latest
+            cibw_env_windows: CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=C:/eigen-src"
     steps:
       - uses: actions/checkout@v4
 
@@ -39,9 +49,97 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Setup clang-cl & Ninja (Windows x64)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $preEnvPath = $env:PATH
+          $pythonDirs = @()
+          if ($env:pythonLocation -and (Test-Path $env:pythonLocation)) {
+            $pythonDirs += $env:pythonLocation
+            $pyScripts = Join-Path $env:pythonLocation "Scripts"
+            if (Test-Path $pyScripts) {
+              $pythonDirs += $pyScripts
+            }
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsRaw = ""
+          if (Test-Path $vswhere) {
+            $vsRaw = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          }
+          $vsPath = if ($vsRaw) { $vsRaw.Trim() } else { "" }
+          $candidateSpecs = @()
+          if ($vsPath) {
+            $candidateSpecs += [pscustomobject]@{ Exe = (Join-Path $vsPath "VC\Tools\Llvm\x64\bin\clang-cl.exe"); VsPriority = 1 }
+          }
+          $candidateSpecs += [pscustomobject]@{ Exe = "C:\Program Files\LLVM\bin\clang-cl.exe"; VsPriority = 0 }
+          foreach ($cmd in @(Get-Command clang-cl.exe -All -ErrorAction SilentlyContinue)) {
+            $candidateSpecs += [pscustomobject]@{ Exe = $cmd.Source; VsPriority = 0 }
+          }
+          $candidates = @()
+          $seenDirs = @{}
+          foreach ($spec in $candidateSpecs) {
+            $exePath = $spec.Exe
+            if (-not $exePath -or -not (Test-Path $exePath)) { continue }
+            $dir = Split-Path -Parent $exePath
+            $normDir = ($dir -replace '/', '\').Trim().TrimEnd('\').ToLowerInvariant()
+            if ($seenDirs.ContainsKey($normDir)) { continue }
+            $seenDirs[$normDir] = $true
+            $ver = [version]"0.0.0"
+            $verOut = (& $exePath --version | Out-String)
+            if ($verOut -match 'clang version (\d+(?:\.\d+){0,2})') {
+              $parts = $matches[1].Split(".")
+              while ($parts.Count -lt 3) { $parts += "0" }
+              $ver = [version]($parts[0..2] -join ".")
+            }
+            $candidates += [pscustomobject]@{
+              Exe = $exePath
+              Dir = $dir
+              NormDir = $normDir
+              Version = $ver
+              VsPriority = $spec.VsPriority
+            }
+          }
+          if ($candidates.Count -eq 0) {
+            throw "clang-cl.exe not found in Visual Studio LLVM tools, C:\Program Files\LLVM\bin, or PATH"
+          }
+          $selected = $candidates | Sort-Object -Property Version, VsPriority -Descending | Select-Object -First 1
+          $clangDir = $selected.Dir
+          $env:PATH = (($pythonDirs + @($clangDir) + @($preEnvPath)) -join ";")
+          python -c "import sys; p = sys.executable; print('Python executable:', p); assert 'windowsapps' not in p.lower(), f'Shadowed by WindowsApps stub: {p}'"
+          python -m pip install --upgrade pip ninja
+          $ninjaCmd = Get-Command ninja.exe -ErrorAction Stop
+          $ninjaDir = Split-Path -Parent $ninjaCmd.Source
+          $emitPaths = @()
+          $emittedSet = @{}
+          foreach ($p in ($pythonDirs + @($clangDir, $ninjaDir))) {
+            if (-not $p -or -not (Test-Path $p)) { continue }
+            $normSlash = $p -replace '/', '\'
+            if ($normSlash -like '*\Microsoft\WindowsApps*') { continue }
+            $np = $normSlash.Trim().TrimEnd('\').ToLowerInvariant()
+            if (-not $np -or $emittedSet.ContainsKey($np)) { continue }
+            $emittedSet[$np] = $true
+            $emitPaths += $p
+          }
+          foreach ($p in $emitPaths) {
+            Add-Content -Path $env:GITHUB_PATH -Value $p
+          }
+          Write-Host "Discovered clang-cl candidates:"
+          foreach ($cand in $candidates) {
+            Write-Host "  - $($cand.Exe) (version=$($cand.Version), vs_bundled=$($cand.VsPriority -eq 1))"
+          }
+          Write-Host "Selected clang-cl: $((Get-Command clang-cl.exe).Source)"
+          Write-Host "Emitted GITHUB_PATH entries:"
+          foreach ($p in $emitPaths) {
+            Write-Host "  - $p"
+          }
+          clang-cl --version
+          ninja --version
+
       # pyproject.toml sets HSK_FETCH_EIGEN=OFF, so each cibuildwheel environment
       # must already have Eigen 3.4.0 on disk (Linux builds run inside manylinux).
-      # Module is explicitly GIL-requiring (no py::mod_gil_not_used()), so skip cp314t/cp315t.
+      # Module is explicitly GIL-requiring (no nb::mod_gil_not_used()), so skip cp314t/cp315t.
       - name: Build wheels
         uses: pypa/cibuildwheel@v4.3.5
         env:
@@ -56,13 +154,14 @@ jobs:
           CIBW_BEFORE_ALL_MACOS: rm -rf /tmp/eigen && git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git /tmp/eigen
           CIBW_ENVIRONMENT_MACOS: CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=/tmp/eigen"
           CIBW_BEFORE_ALL_WINDOWS: python -c "import shutil; shutil.rmtree('C:/eigen-src', ignore_errors=True)" && git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git C:/eigen-src
-          CIBW_ENVIRONMENT_WINDOWS: CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=C:/eigen-src"
+          CIBW_ENVIRONMENT_WINDOWS: ${{ matrix.cibw_env_windows }}
           CIBW_TEST_REQUIRES: "pytest>=7"
-          CIBW_TEST_COMMAND: 'python -c "import hsk; assert hsk.BACKEND == ''native'', hsk.BACKEND" && pytest -v {project}/tests/test_core_priorities.py'
+          # Full optional-dependency ML coverage runs in .github/workflows/ml-tests.yml.
+          CIBW_TEST_COMMAND: 'python -c "import hsk; assert hsk.BACKEND == ''native'', hsk.BACKEND; import hsk.ml as ml; assert ml.__all__; import hsk.nystrom; assert callable(hsk.rsvd_certified); assert callable(hsk.nystrom.implicit_nystrom_fit)" && pytest -v {project}/tests/test_core_priorities.py'
 
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}
+          name: ${{ matrix.artifact_name }}
           path: wheelhouse/*.whl
           if-no-files-found: error
 
@@ -76,18 +175,158 @@ jobs:
         include:
           - os: ubuntu-latest
             label: Linux
+            manylinux_image: quay.io/pypa/manylinux_2_28_x86_64
+            duckdb_platform: linux_amd64
           - os: ubuntu-24.04-arm
             label: Linux-arm64
+            manylinux_image: quay.io/pypa/manylinux_2_28_aarch64
+            duckdb_platform: linux_arm64
           - os: windows-latest
             label: Windows
+            manylinux_image: ""
+            duckdb_platform: windows_amd64
           - os: macos-latest
             label: macOS
+            manylinux_image: ""
+            duckdb_platform: ""
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Setup clang-cl & Ninja (Windows x64)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $preEnvPath = $env:PATH
+          $prePaths = @{}
+          foreach ($p in ($preEnvPath -split ";")) {
+            if ($p) {
+              $np = ($p -replace '/', '\').Trim().TrimEnd('\').ToLowerInvariant()
+              if ($np) { $prePaths[$np] = $true }
+            }
+          }
+          $pythonDirs = @()
+          if ($env:pythonLocation -and (Test-Path $env:pythonLocation)) {
+            $pythonDirs += $env:pythonLocation
+            $pyScripts = Join-Path $env:pythonLocation "Scripts"
+            if (Test-Path $pyScripts) {
+              $pythonDirs += $pyScripts
+            }
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsRaw = ""
+          if (Test-Path $vswhere) {
+            $vsRaw = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          }
+          $vsPath = if ($vsRaw) { $vsRaw.Trim() } else { "" }
+          $vcvarsPaths = @()
+          if ($vsPath) {
+            $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+            if (Test-Path $vcvars) {
+              $envLines = cmd /c "`"$vcvars`" >nul && set"
+              foreach ($line in $envLines) {
+                if ($line -match "^([^=]+)=(.*)$") {
+                  $k = $matches[1]
+                  $v = $matches[2]
+                  if ($k -ieq "Path") {
+                    $vcvarsPaths = @($v -split ";" | Where-Object { $_ -and (Test-Path $_) })
+                    $env:PATH = $v
+                  } elseif ($k -match "^(INCLUDE|LIB|LIBPATH|VCTools.*|VCINSTALLDIR|WindowsSdk.*|UniversalCRTSdkDir|UCRTVersion)$") {
+                    Add-Content -Path $env:GITHUB_ENV -Value "$k=$v"
+                  }
+                }
+              }
+            }
+          }
+          $candidateSpecs = @()
+          if ($vsPath) {
+            $candidateSpecs += [pscustomobject]@{ Exe = (Join-Path $vsPath "VC\Tools\Llvm\x64\bin\clang-cl.exe"); VsPriority = 1 }
+          }
+          $candidateSpecs += [pscustomobject]@{ Exe = "C:\Program Files\LLVM\bin\clang-cl.exe"; VsPriority = 0 }
+          foreach ($cmd in @(Get-Command clang-cl.exe -All -ErrorAction SilentlyContinue)) {
+            $candidateSpecs += [pscustomobject]@{ Exe = $cmd.Source; VsPriority = 0 }
+          }
+          $candidates = @()
+          $seenDirs = @{}
+          foreach ($spec in $candidateSpecs) {
+            $exePath = $spec.Exe
+            if (-not $exePath -or -not (Test-Path $exePath)) { continue }
+            $dir = Split-Path -Parent $exePath
+            $normDir = ($dir -replace '/', '\').Trim().TrimEnd('\').ToLowerInvariant()
+            if ($seenDirs.ContainsKey($normDir)) { continue }
+            $seenDirs[$normDir] = $true
+            $ver = [version]"0.0.0"
+            $verOut = (& $exePath --version | Out-String)
+            if ($verOut -match 'clang version (\d+(?:\.\d+){0,2})') {
+              $parts = $matches[1].Split(".")
+              while ($parts.Count -lt 3) { $parts += "0" }
+              $ver = [version]($parts[0..2] -join ".")
+            }
+            $candidates += [pscustomobject]@{
+              Exe = $exePath
+              Dir = $dir
+              NormDir = $normDir
+              Version = $ver
+              VsPriority = $spec.VsPriority
+            }
+          }
+          if ($candidates.Count -eq 0) {
+            throw "clang-cl.exe not found in Visual Studio LLVM tools, C:\Program Files\LLVM\bin, or PATH"
+          }
+          $selected = $candidates | Sort-Object -Property Version, VsPriority -Descending | Select-Object -First 1
+          $clangDir = $selected.Dir
+          $clangNorm = $selected.NormDir
+          $rejectedDirs = @{}
+          foreach ($cand in $candidates) {
+            if ($cand.NormDir -ne $clangNorm) {
+              $rejectedDirs[$cand.NormDir] = $true
+            }
+          }
+          $newVcvarsPaths = @()
+          foreach ($p in $vcvarsPaths) {
+            $normSlash = $p -replace '/', '\'
+            if ($normSlash -like '*\Microsoft\WindowsApps*') { continue }
+            $np = $normSlash.Trim().TrimEnd('\').ToLowerInvariant()
+            if (-not $np -or $prePaths.ContainsKey($np) -or $rejectedDirs.ContainsKey($np) -or $np -eq $clangNorm) { continue }
+            $newVcvarsPaths += $p
+          }
+          $env:PATH = (($pythonDirs + @($clangDir) + $newVcvarsPaths + @($preEnvPath)) -join ";")
+          python -c "import sys; p = sys.executable; print('Python executable:', p); assert 'windowsapps' not in p.lower(), f'Shadowed by WindowsApps stub: {p}'"
+          python -m pip install --upgrade pip ninja
+          $ninjaCmd = Get-Command ninja.exe -ErrorAction Stop
+          $ninjaDir = Split-Path -Parent $ninjaCmd.Source
+          $emitPaths = @()
+          $emittedSet = @{}
+          foreach ($p in ($pythonDirs + @($clangDir, $ninjaDir) + $newVcvarsPaths)) {
+            if (-not $p -or -not (Test-Path $p)) { continue }
+            $normSlash = $p -replace '/', '\'
+            if ($normSlash -like '*\Microsoft\WindowsApps*') { continue }
+            $np = $normSlash.Trim().TrimEnd('\').ToLowerInvariant()
+            if (-not $np -or $emittedSet.ContainsKey($np)) { continue }
+            $emittedSet[$np] = $true
+            $emitPaths += $p
+          }
+          foreach ($p in $emitPaths) {
+            Add-Content -Path $env:GITHUB_PATH -Value $p
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "CC=clang-cl"
+          Add-Content -Path $env:GITHUB_ENV -Value "CXX=clang-cl"
+          Add-Content -Path $env:GITHUB_ENV -Value "CMAKE_GENERATOR=Ninja"
+          Write-Host "Discovered clang-cl candidates:"
+          foreach ($cand in $candidates) {
+            Write-Host "  - $($cand.Exe) (version=$($cand.Version), vs_bundled=$($cand.VsPriority -eq 1))"
+          }
+          Write-Host "Selected clang-cl: $((Get-Command clang-cl.exe).Source)"
+          Write-Host "Emitted GITHUB_PATH entries:"
+          foreach ($p in $emitPaths) {
+            Write-Host "  - $p"
+          }
+          clang-cl --version
+          ninja --version
 
       - name: Set Eigen path
         id: eigen
@@ -108,22 +347,147 @@ jobs:
       - name: Build standalone DuckDB C API v1 extension
         shell: bash
         run: |
-          cmake -S . -B build-ext \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DHSK_FETCH_EIGEN=OFF \
-            -DHSK_BUILD_DUCKDB_EXTENSION=ON \
-            -DHSK_BUILD_PYTHON=OFF \
-            -DHSK_BUILD_TESTS=OFF \
-            -DHSK_EIGEN_INCLUDE_DIR="${{ steps.eigen.outputs.dir }}"
-          cmake --build build-ext --config Release --target duckdb_hsk --parallel 4
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            docker run --rm \
+              -u "$(id -u):$(id -g)" \
+              -e HOME=/tmp \
+              -e DDB_PLATFORM="${{ matrix.duckdb_platform }}" \
+              -e EXT_LABEL="${{ matrix.label }}" \
+              -v "$PWD:/work" \
+              -v "${{ steps.eigen.outputs.dir }}:/tmp/eigen:ro" \
+              -w /work \
+              "${{ matrix.manylinux_image }}" \
+              bash -euo pipefail -c '
+                PY=/opt/python/cp312-cp312/bin/python3
+                if ! command -v cmake >/dev/null 2>&1; then
+                  "$PY" -m pip install --quiet --target /tmp/cmake "cmake>=3.18"
+                  export PATH="/tmp/cmake/bin:$PATH"
+                fi
+                cmake -S . -B build-ext \
+                  -DCMAKE_BUILD_TYPE=Release \
+                  -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG -ffunction-sections -fdata-sections -fno-trapping-math -pthread" \
+                  -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc -pthread -Wl,--exclude-libs,ALL -Wl,--gc-sections -Wl,-u,hsk_init_c_api" \
+                  -DHSK_FETCH_EIGEN=OFF \
+                  -DHSK_BUILD_DUCKDB_EXTENSION=ON \
+                  -DHSK_BUILD_PYTHON=OFF \
+                  -DHSK_BUILD_TESTS=OFF \
+                  -DHSK_DUCKDB_PLATFORM="$DDB_PLATFORM" \
+                  -DHSK_EIGEN_INCLUDE_DIR=/tmp/eigen \
+                  -DPython3_EXECUTABLE="$PY"
+                cmake --build build-ext --config Release --target duckdb_hsk --parallel 4
+                test -f build-ext/libhsk_duckdb_raw.so
+                strip --strip-unneeded build-ext/libhsk_duckdb_raw.so
+                mkdir -p dist-ext
+                "$PY" scripts/append_extension_metadata.py \
+                  -l build-ext/libhsk_duckdb_raw.so \
+                  -n hsk \
+                  -p "$DDB_PLATFORM" \
+                  -dv v1.2.0 \
+                  -ev v0.3.0 \
+                  --abi-type C_STRUCT \
+                  -o "dist-ext/hsk-${EXT_LABEL}.duckdb_extension"
+              '
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            ARCH="$(uname -m)"
+            if [ "$ARCH" = "arm64" ]; then
+              DDB_PLATFORM="osx_arm64"
+            else
+              DDB_PLATFORM="osx_amd64"
+            fi
+            cmake -S . -B build-ext \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG -fno-trapping-math" \
+              -DHSK_FETCH_EIGEN=OFF \
+              -DHSK_BUILD_DUCKDB_EXTENSION=ON \
+              -DHSK_BUILD_PYTHON=OFF \
+              -DHSK_BUILD_TESTS=OFF \
+              -DHSK_DUCKDB_PLATFORM="$DDB_PLATFORM" \
+              -DHSK_EIGEN_INCLUDE_DIR="${{ steps.eigen.outputs.dir }}"
+            cmake --build build-ext --config Release --target duckdb_hsk --parallel 4
+            test -f build-ext/libhsk_duckdb_raw.dylib
+            strip -x build-ext/libhsk_duckdb_raw.dylib
+            codesign --force --sign - build-ext/libhsk_duckdb_raw.dylib
+            mkdir -p dist-ext
+            python scripts/append_extension_metadata.py \
+              -l build-ext/libhsk_duckdb_raw.dylib \
+              -n hsk \
+              -p "$DDB_PLATFORM" \
+              -dv v1.2.0 \
+              -ev v0.3.0 \
+              --abi-type C_STRUCT \
+              -o "dist-ext/hsk-${{ matrix.label }}.duckdb_extension"
+          else
+            which clang-cl
+            clang-cl --version
+            cmake -S . -B build-ext -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DHSK_FETCH_EIGEN=OFF \
+              -DHSK_BUILD_DUCKDB_EXTENSION=ON \
+              -DHSK_BUILD_PYTHON=OFF \
+              -DHSK_BUILD_TESTS=OFF \
+              -DHSK_DUCKDB_PLATFORM="${{ matrix.duckdb_platform }}" \
+              -DHSK_EIGEN_INCLUDE_DIR="${{ steps.eigen.outputs.dir }}"
+            cmake --build build-ext --config Release --target duckdb_hsk --parallel 4
+          fi
+
+      - name: Audit Linux DuckDB extension ABI
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          RAW_SO="build-ext/libhsk_duckdb_raw.so"
+          test -f "$RAW_SO"
+
+          ldd_out="$(ldd "$RAW_SO")"
+          printf '%s\n' "$ldd_out"
+          if printf '%s\n' "$ldd_out" | grep -Eq 'libstdc\+\+\.so|libgcc_s\.so|libgomp\.so'; then
+            echo "ERROR: Forbidden runtime dependency detected in $RAW_SO" >&2
+            exit 1
+          fi
+
+          nm_out="$(nm -D --defined-only "$RAW_SO")"
+          if ! printf '%s\n' "$nm_out" | grep -Eq ' T hsk_init_c_api$'; then
+            echo "ERROR: Entrypoint symbol hsk_init_c_api is not exported from $RAW_SO" >&2
+            printf '%s\n' "$nm_out" >&2
+            exit 1
+          fi
+
+          python - <<'PY'
+          import re
+          import subprocess
+
+          so = "build-ext/libhsk_duckdb_raw.so"
+          vinfo = subprocess.check_output(["readelf", "--version-info", so], text=True)
+          bad_cxx = re.findall(r"(?:GLIBCXX|CXXABI)_[0-9.]+", vinfo)
+          assert not bad_cxx, f"Unexpected dynamic C++ ABI symbols: {sorted(set(bad_cxx))}"
+          vers = sorted(
+              {tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_(\d+(?:\.\d+)+)", vinfo)}
+          )
+          print("readelf GLIBC versions:", [".".join(map(str, v)) for v in vers])
+          assert vers, "No GLIBC_ symbol versions found in readelf --version-info"
+          too_new = [v for v in vers if v > (2, 28)]
+          assert not too_new, f"GLIBC symbol version exceeds 2.28: {too_new}"
+
+          dynsyms = subprocess.check_output(["objdump", "-T", so], text=True)
+          tvers = sorted(
+              {tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_(\d+(?:\.\d+)+)", dynsyms)}
+          )
+          print("objdump -T GLIBC versions:", [".".join(map(str, v)) for v in tvers])
+          t_too_new = [v for v in tvers if v > (2, 28)]
+          assert not t_too_new, f"objdump -T GLIBC symbol version exceeds 2.28: {t_too_new}"
+          PY
 
       - name: Stage extension binary
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist-ext
-          test -f build-ext/hsk.duckdb_extension
-          cp build-ext/hsk.duckdb_extension "dist-ext/hsk-${{ matrix.label }}.duckdb_extension"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            test -f build-ext/hsk.duckdb_extension
+            cp build-ext/hsk.duckdb_extension "dist-ext/hsk-${{ matrix.label }}.duckdb_extension"
+          fi
+          test -f "dist-ext/hsk-${{ matrix.label }}.duckdb_extension"
           ls -lh dist-ext
 
       - name: Smoke-test extension against duckdb==2.0.1
@@ -156,17 +520,17 @@ jobs:
                   FROM range(100000) t(i);
               """)
 
-              # 7-arg default hsk_sketch_agg
+              # 7-arg default hsk_sketch_agg (96-byte HSK2)
               blob7 = con.execute(
                   "SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT) FROM e;"
               ).fetchone()[0]
-              assert isinstance(blob7, bytes) and len(blob7) > 88
+              assert isinstance(blob7, bytes) and blob7[:4] == b"HSK2" and len(blob7) > 96
 
-              # 10-arg custom hsk_sketch_agg
+              # 10-arg custom hsk_sketch_agg (96-byte HSK2)
               blob10 = con.execute(
                   "SELECT hsk_sketch_agg(r, c, v, 1000, 500, 5, 42::UBIGINT, 16, 4.0, 16.0) FROM e;"
               ).fetchone()[0]
-              assert isinstance(blob10, bytes) and len(blob10) > len(blob7)
+              assert isinstance(blob10, bytes) and blob10[:4] == b"HSK2" and len(blob10) > len(blob7)
 
               # Scalar hsk_sketch_merge & aggregate hsk_sketch_merge_agg
               merged_agg = con.execute("""
@@ -218,8 +582,8 @@ jobs:
           path: dist-ext/*.duckdb_extension
           if-no-files-found: error
 
-  emit-os-hsk1:
-    name: Emit HSK1 blobs (${{ matrix.label }})
+  emit-os-hsk2:
+    name: Emit HSK2 blobs (${{ matrix.label }})
     needs: [wheels, duckdb-extension]
     runs-on: ${{ matrix.os }}
     strategy:
@@ -250,7 +614,7 @@ jobs:
           name: duckdb-extension-${{ matrix.label }}
           path: dist-ext
 
-      - name: Generate Python & DuckDB 2.0.1 HSK1 blobs
+      - name: Generate Python & DuckDB 2.0.1 HSK2 blobs
         shell: bash
         run: |
           set -euo pipefail
@@ -267,7 +631,7 @@ jobs:
           assert hsk.BACKEND == "native", hsk.BACKEND
           label = "${{ matrix.label }}"
           shard_id = int("${{ matrix.shard_id }}")
-          out_dir = pathlib.Path("hsk1-blobs")
+          out_dir = pathlib.Path("hsk2-blobs")
           out_dir.mkdir(parents=True, exist_ok=True)
 
           ext_src = pathlib.Path(f"dist-ext/hsk-{label}.duckdb_extension")
@@ -282,7 +646,7 @@ jobs:
           cols_all = (idx * 31 + 5) % 160
           vals_all = np.sin(idx * 0.125) * 4.0 + ((idx % 7) - 3) * 0.25
 
-          # 1) Full reference sketch (single-threaded SQL vs Python -> must be byte-for-byte identical across all OSes)
+          # 1) Full reference sketch (96-byte HSK2)
           py_ref = hsk.StreamingSketch(240, 160, rank=6, oversample=12, core_factor=4.0, c_factor=8.0, seed=0xBEEF42)
           py_ref.update_coo(rows_all, cols_all, vals_all)
           py_ref_bytes = py_ref.to_bytes()
@@ -309,33 +673,36 @@ jobs:
           ).fetchone()[0]
           con.close()
 
-          def assert_hsk1_equiv(a: bytes, b: bytes, tag: str) -> None:
-              assert a[:4] == b"HSK1" and b[:4] == b"HSK1", f"{tag}: invalid HSK1 magic"
-              assert len(a) == len(b), f"{tag}: HSK1 byte length mismatch ({len(a)} vs {len(b)})"
+          expected_len = 96 + py_ref.memory_bytes()
+
+          def assert_hsk2_equiv(a: bytes, b: bytes, tag: str) -> None:
+              assert a[:4] == b"HSK2" and b[:4] == b"HSK2", f"{tag}: invalid HSK2 magic"
+              assert len(a) == len(b) == expected_len, f"{tag}: HSK2 byte length mismatch ({len(a)} vs {len(b)} vs {expected_len})"
+              assert a[:88] == b[:88], f"{tag}: HSK2 88-byte pre-checksum header mismatch"
               ua, sa, va = hsk.StreamingSketch.from_bytes(a).finalize(6)
               ub, sb, vb = hsk.StreamingSketch.from_bytes(b).finalize(6)
               np.testing.assert_allclose(sa, sb, rtol=1e-12, atol=1e-12)
               np.testing.assert_allclose((ua * sa) @ va.T, (ub * sb) @ vb.T, rtol=1e-11, atol=1e-11)
 
-          assert_hsk1_equiv(py_ref_bytes, sql_ref_bytes, f"{label} ref")
-          assert_hsk1_equiv(py_shard_bytes, sql_shard_bytes, f"{label} shard")
+          assert_hsk2_equiv(py_ref_bytes, sql_ref_bytes, f"{label} ref")
+          assert_hsk2_equiv(py_shard_bytes, sql_shard_bytes, f"{label} shard")
 
-          (out_dir / f"ref-py-{label}.hsk1").write_bytes(py_ref_bytes)
-          (out_dir / f"ref-sql-{label}.hsk1").write_bytes(sql_ref_bytes)
-          (out_dir / f"shard-py-{label}.hsk1").write_bytes(py_shard_bytes)
-          (out_dir / f"shard-sql-{label}.hsk1").write_bytes(sql_shard_bytes)
-          print(f"{label}: emitted verified Python & DuckDB HSK1 blobs ({len(py_ref_bytes)} bytes each)")
+          (out_dir / f"ref-py-{label}.hsk2").write_bytes(py_ref_bytes)
+          (out_dir / f"ref-sql-{label}.hsk2").write_bytes(sql_ref_bytes)
+          (out_dir / f"shard-py-{label}.hsk2").write_bytes(py_shard_bytes)
+          (out_dir / f"shard-sql-{label}.hsk2").write_bytes(sql_shard_bytes)
+          print(f"{label}: emitted verified Python & DuckDB HSK2 blobs ({len(py_ref_bytes)} bytes each)")
           PY
 
       - uses: actions/upload-artifact@v4
         with:
-          name: hsk1-blobs-${{ matrix.label }}
-          path: hsk1-blobs/*.hsk1
+          name: hsk2-blobs-${{ matrix.label }}
+          path: hsk2-blobs/*.hsk2
           if-no-files-found: error
 
-  cross-os-hsk1-roundtrip:
-    name: Cross-OS HSK1 round-trip (${{ matrix.label }})
-    needs: [wheels, duckdb-extension, emit-os-hsk1]
+  cross-os-hsk2-roundtrip:
+    name: Cross-OS HSK2 round-trip (${{ matrix.label }})
+    needs: [wheels, duckdb-extension, emit-os-hsk2]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
@@ -364,11 +731,11 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: hsk1-blobs-*
+          pattern: hsk2-blobs-*
           path: blobs
           merge-multiple: true
 
-      - name: Verify Linux <-> Windows <-> macOS & Python <-> DuckDB HSK1 parity
+      - name: Verify Linux <-> Windows <-> macOS & Python <-> DuckDB HSK2 parity
         shell: bash
         run: |
           set -euo pipefail
@@ -388,23 +755,24 @@ jobs:
           blobs_dir = pathlib.Path("blobs")
           os_labels = ["Linux", "Windows", "macOS"]
 
-          # 1) Cross-OS HSK1 header, length & machine-precision parity across Linux, Windows, macOS & Python, DuckDB
+          # 1) Cross-OS 96-byte HSK2 header, length & machine-precision parity across Linux, Windows, macOS & Python, DuckDB
           ref_blobs = {}
           for osl in os_labels:
-              ref_blobs[(osl, "py")] = (blobs_dir / f"ref-py-{osl}.hsk1").read_bytes()
-              ref_blobs[(osl, "sql")] = (blobs_dir / f"ref-sql-{osl}.hsk1").read_bytes()
+              ref_blobs[(osl, "py")] = (blobs_dir / f"ref-py-{osl}.hsk2").read_bytes()
+              ref_blobs[(osl, "sql")] = (blobs_dir / f"ref-sql-{osl}.hsk2").read_bytes()
           canonical = ref_blobs[("Linux", "py")]
           u_can, s_can, v_can = hsk.StreamingSketch.from_bytes(canonical).finalize(6)
           for key, data in ref_blobs.items():
-              assert data[:4] == b"HSK1" and len(data) == len(canonical), f"Cross-OS HSK1 layout mismatch for {key} on {label}!"
+              assert data[:4] == b"HSK2" and len(data) == len(canonical), f"Cross-OS HSK2 layout mismatch for {key} on {label}!"
+              assert data[:88] == canonical[:88], f"Cross-OS HSK2 header mismatch for {key} on {label}!"
               u_k, s_k, v_k = hsk.StreamingSketch.from_bytes(data).finalize(6)
               np.testing.assert_allclose(s_k, s_can, rtol=1e-12, atol=1e-12)
               np.testing.assert_allclose((u_k * s_k) @ v_k.T, (u_can * s_can) @ v_can.T, rtol=1e-11, atol=1e-11)
 
           # 2) Cross-OS shard merge: Linux Python shard + Windows SQL shard + macOS Python shard
-          shard_linux = (blobs_dir / "shard-py-Linux.hsk1").read_bytes()
-          shard_windows = (blobs_dir / "shard-sql-Windows.hsk1").read_bytes()
-          shard_macos = (blobs_dir / "shard-py-macOS.hsk1").read_bytes()
+          shard_linux = (blobs_dir / "shard-py-Linux.hsk2").read_bytes()
+          shard_windows = (blobs_dir / "shard-sql-Windows.hsk2").read_bytes()
+          shard_macos = (blobs_dir / "shard-py-macOS.hsk2").read_bytes()
 
           sk_py = hsk.StreamingSketch.from_bytes(shard_linux)
           sk_py.merge_bytes(shard_windows)
@@ -434,6 +802,7 @@ jobs:
                   "SELECT hsk_sketch_merge(hsk_sketch_merge(?, ?), ?);",
                   [shard_linux, shard_windows, shard_macos],
               ).fetchone()[0]
+              assert sql_merged_agg[:4] == b"HSK2" and sql_merged_scalar[:4] == b"HSK2"
 
               _, s_sql_agg, _ = hsk.StreamingSketch.from_bytes(sql_merged_agg).finalize(6)
               _, s_sql_scalar, _ = hsk.StreamingSketch.from_bytes(sql_merged_scalar).finalize(6)
@@ -459,12 +828,12 @@ jobs:
           finally:
               shutil.rmtree(tmp, ignore_errors=True)
 
-          print(f"Cross-OS HSK1 round-trip passed on {label}!")
+          print(f"Cross-OS HSK2 round-trip passed on {label}!")
           PY
 
   publish-pypi:
     name: Publish wheels to PyPI
-    needs: [wheels, duckdb-extension, cross-os-hsk1-roundtrip]
+    needs: [wheels, duckdb-extension, cross-os-hsk2-roundtrip]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:
@@ -482,3 +851,35 @@ jobs:
 
       - name: Publish distribution to PyPI via Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-duckdb-extensions:
+    name: Attach DuckDB extensions to GitHub Release
+    needs: [duckdb-extension, cross-os-hsk2-roundtrip]
+    if: github.event_name == 'release' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: duckdb-extension-*
+          path: dist-ext
+          merge-multiple: true
+
+      - name: List DuckDB extension assets
+        run: ls -lh dist-ext/*.duckdb_extension
+
+      - name: Upload DuckDB extensions to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-ext/*.duckdb_extension --clobber
+          elif [ "${{ github.event_name }}" = "release" ]; then
+            echo "ERROR: Release $TAG not found for release event" >&2
+            exit 1
+          else
+            echo "No GitHub Release exists yet for $TAG; assets will be attached when the release is published."
+          fi
