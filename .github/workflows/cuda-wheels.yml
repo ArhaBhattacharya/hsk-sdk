@@ -1,0 +1,166 @@
+name: Build Linux CUDA 12 Wheels
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git tag or branch to build (e.g. v0.3.0)"
+        required: true
+        default: "v0.3.0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-cuda-wheel:
+    name: CUDA 12 Wheel (cp${{ matrix.py_tag }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python_version: "3.11"
+            py_tag: "311"
+          - python_version: "3.12"
+            py_tag: "312"
+          - python_version: "3.13"
+            py_tag: "313"
+          - python_version: "3.14"
+            py_tag: "314"
+          - python_version: "3.15"
+            py_tag: "315"
+    steps:
+      - name: Free runner disk space for CUDA devel image
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Clone Eigen 3.4.0
+        shell: bash
+        run: |
+          rm -rf /tmp/eigen
+          git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git /tmp/eigen
+
+      - name: Write wheel ABI audit script
+        shell: bash
+        run: |
+          cat <<'PY' > /tmp/audit_cuda_wheel.py
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          whl = Path(sys.argv[1])
+          with tempfile.TemporaryDirectory() as td:
+              with zipfile.ZipFile(whl) as zf:
+                  zf.extractall(td)
+              sos = sorted(Path(td).rglob("*.so"))
+              names = [p.name for p in sos]
+              assert any("hsk_native" in n for n in names), f"Missing hsk_native: {names}"
+              cuda_sos = [p for p in sos if "hsk_cuda" in p.name]
+              assert cuda_sos, f"Missing hsk_cuda: {names}"
+              print(f"Wheel: {whl.name}")
+              for so in sos:
+                  vinfo = subprocess.check_output(["readelf", "--version-info", str(so)], text=True)
+                  glibc = sorted({tuple(map(int, m.split("."))) for m in re.findall(r"GLIBC_(\d+(?:\.\d+)+)", vinfo)})
+                  glibcxx = sorted({tuple(map(int, m.split("."))) for m in re.findall(r"GLIBCXX_(\d+(?:\.\d+)+)", vinfo)})
+                  dyn = subprocess.check_output(["readelf", "-d", str(so)], text=True)
+                  needed = re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn)
+                  max_glibc = ".".join(map(str, glibc[-1])) if glibc else "none"
+                  max_glibcxx = ".".join(map(str, glibcxx[-1])) if glibcxx else "none"
+                  print(f"  {so.name}: max_GLIBC={max_glibc} | max_GLIBCXX={max_glibcxx} | NEEDED={needed}")
+                  assert not glibc or glibc[-1] <= (2, 34), f"{so.name} exceeds GLIBC 2.34: {max_glibc}"
+              elfs = subprocess.check_output(["cuobjdump", "--list-elf", str(cuda_sos[0])], text=True)
+              for arch in ("sm_75", "sm_80", "sm_86", "sm_89"):
+                  assert arch in elfs, f"Missing {arch} in {cuda_sos[0].name}:\n{elfs}"
+              print("  cuobjdump verified arches: sm_75, sm_80, sm_86, sm_89")
+          PY
+
+      - name: Build and audit manylinux_2_34_x86_64 CUDA 12 wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/dist-cuda"
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v /tmp/eigen:/tmp/eigen:ro \
+            -v /tmp/audit_cuda_wheel.py:/tmp/audit_cuda_wheel.py:ro \
+            -v "$PWD/dist-cuda:/out" \
+            -e PY_VER="${{ matrix.python_version }}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            nvidia/cuda:12.8.1-devel-rockylinux9 \
+            bash -euo pipefail -c '
+              dnf install -y -q gcc gcc-c++ binutils tar xz gzip
+              curl -LsSf https://astral.sh/uv/install.sh | sh
+              export PATH="/root/.local/bin:/usr/local/cuda/bin:$PATH"
+              export CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
+              export PYTHONUTF8=1
+
+              nvcc --version
+              ldd --version | head -n 1
+
+              cp -a /src /tmp/hsk-sdk
+              uv python install "$PY_VER"
+              PY="$(uv python find "$PY_VER")"
+              uv venv --python "$PY" /tmp/venv
+              uv pip install --python /tmp/venv/bin/python pip "wheel>=0.42,<0.46" "scikit-build-core>=0.10" "nanobind>=3.1" cmake ninja
+              export PATH="/tmp/venv/bin:$PATH"
+
+              mkdir -p /tmp/raw_wheels
+              /tmp/venv/bin/python -m pip wheel /tmp/hsk-sdk \
+                --no-build-isolation \
+                --no-deps \
+                -C cmake.define.HSK_EIGEN_INCLUDE_DIR=/tmp/eigen \
+                -C cmake.define.HSK_BUILD_CUDA=ON \
+                -C "cmake.define.CMAKE_CUDA_ARCHITECTURES=75;80;86;89" \
+                -w /tmp/raw_wheels
+
+              RAW_WHL="$(ls /tmp/raw_wheels/hsk_sdk-*.whl)"
+              /tmp/venv/bin/python -m wheel tags --platform-tag manylinux_2_34_x86_64 --remove "$RAW_WHL"
+              FINAL_WHL="$(ls /tmp/raw_wheels/hsk_sdk-*manylinux_2_34_x86_64.whl)"
+
+              /tmp/venv/bin/python /tmp/audit_cuda_wheel.py "$FINAL_WHL"
+
+              cp "$FINAL_WHL" /out/
+              chown -R "$HOST_UID:$HOST_GID" /out
+            '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cuda-wheel-cp${{ matrix.py_tag }}
+          path: dist-cuda/*.whl
+          if-no-files-found: error
+
+  bundle-cuda-wheels:
+    name: Bundle CUDA 12 Wheels & Checksums
+    needs: [build-cuda-wheel]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cuda-wheel-*
+          path: dist-cuda
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and list wheels
+        shell: bash
+        run: |
+          cd dist-cuda
+          ls -lh *.whl
+          sha256sum *.whl | tee SHA256SUMS-cuda.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cuda-wheels-${{ inputs.ref }}
+          path: dist-cuda/*
+          if-no-files-found: error
