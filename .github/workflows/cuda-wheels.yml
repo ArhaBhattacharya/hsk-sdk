@@ -107,7 +107,7 @@ jobs:
               export PYTHONUTF8=1
 
               nvcc --version
-              ldd --version | head -n 1
+              ldd --version
 
               cp -a /src /tmp/hsk-sdk
               uv python install "$PY_VER"
