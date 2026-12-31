@@ -166,11 +166,11 @@ jobs:
             echo "dir=/tmp/eigen" >> "${GITHUB_OUTPUT}"
           fi
 
-      - name: Clone Eigen 3.4.0
+      - name: Clone Eigen 3.4.1
         shell: bash
         run: |
           rm -rf "${{ steps.eigen.outputs.dir }}"
-          git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git "${{ steps.eigen.outputs.dir }}"
+          git clone --depth 1 --branch 3.4.1 https://gitlab.com/libeigen/eigen.git "${{ steps.eigen.outputs.dir }}"
 
       - name: Build and run C++17 ctest
         shell: bash

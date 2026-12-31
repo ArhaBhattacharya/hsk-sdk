@@ -286,7 +286,7 @@ SELECT UNNEST(hsk_sketch_svd_list(s.sk, 5), recursive := true) FROM s;
 | Component | Python Wheel | Standalone DuckDB Extension |
 |---|---|---|
 | **Compiler & Build** | C++17 compiler, CMake ≥ 3.15 | C++17 compiler, CMake ≥ 3.15 |
-| **Dependencies** | Eigen ≥ 3.3 (CI uses `3.4.0`), `numpy>=1.23`, `scipy>=1.9` | Eigen ≥ 3.3 (fetched automatically if needed), Python 3 (for footer script) |
+| **Dependencies** | Eigen ≥ 3.3 (CI and wheels use `3.4.1`; its SVD can crash or be wrong for rank-deficient matrices before that), `numpy>=1.23`, `scipy>=1.9` | Eigen ≥ 3.3 (fetched automatically if needed), Python 3 (for footer script) |
 | **DuckDB Source Needed?** | N/A | **No** — vendored Stable C API v1 headers live in `native/duckdb_c_api/` |
 | **Python** | CPython 3.11 – 3.15 (GIL-requiring) | Any Python 3 interpreter (runs `scripts/append_extension_metadata.py`) |
 
@@ -297,14 +297,14 @@ SELECT UNNEST(hsk_sketch_svd_list(s.sk, 5), recursive := true) FROM s;
 ```bash
 # Linux / macOS
 git clone https://github.com/ArhaBhattacharya/hsk-sdk.git && cd hsk-sdk
-git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git /tmp/eigen
+git clone --depth 1 --branch 3.4.1 https://gitlab.com/libeigen/eigen.git /tmp/eigen
 CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=/tmp/eigen" python -m pip install .
 ```
 
 ```powershell
 # Windows (run inside Developer PowerShell for VS so MSVC is on PATH)
 git clone https://github.com/ArhaBhattacharya/hsk-sdk.git; cd hsk-sdk
-git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git C:\src\eigen
+git clone --depth 1 --branch 3.4.1 https://gitlab.com/libeigen/eigen.git C:\src\eigen
 $env:CMAKE_ARGS = "-DHSK_EIGEN_INCLUDE_DIR=C:/src/eigen"
 python -m pip install .
 ```

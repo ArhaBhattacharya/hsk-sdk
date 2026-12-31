@@ -35,10 +35,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Clone Eigen 3.4.0
+      - name: Clone Eigen 3.4.1
         run: |
           rm -rf /tmp/eigen
-          git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git /tmp/eigen
+          git clone --depth 1 --branch 3.4.1 https://gitlab.com/libeigen/eigen.git /tmp/eigen
 
       - name: Install build and core dependencies
         run: |

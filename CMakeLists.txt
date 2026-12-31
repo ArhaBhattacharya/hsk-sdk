@@ -31,7 +31,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-option(HSK_FETCH_EIGEN "Download Eigen 3.4.0 if it cannot be found" ON)
+option(HSK_FETCH_EIGEN "Download Eigen 3.4.1 if it cannot be found" ON)
 option(HSK_BUILD_DUCKDB_EXTENSION "Build standalone DuckDB C API v1 extension" OFF)
 option(HSK_BUILD_PYTHON "Build the hsk_native Python module" OFF)
 option(HSK_BUILD_TESTS "Build C++17 SDK unit tests" OFF)
@@ -51,7 +51,7 @@ else()
     include(FetchContent)
     FetchContent_Declare(hsk_eigen
       GIT_REPOSITORY https://gitlab.com/libeigen/eigen.git
-      GIT_TAG        3.4.0
+      GIT_TAG        3.4.1
       GIT_SHALLOW    TRUE
       SOURCE_SUBDIR  hsk-header-only-no-cmake)   # populate only; do not add Eigen's own targets
     FetchContent_MakeAvailable(hsk_eigen)

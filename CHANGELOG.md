@@ -7,7 +7,7 @@ All notable changes to `hsk-sdk` are documented in this file.
 A bugfix release. Most of these bugs returned a wrong answer, or hid a failure, without an error.
 
 ### Behavior Changes
-- Certificates change for existing seeds, because their probes now come from a mixed copy of the seed. `U`, `S`, and `V` stay the same unless a column had to be replaced after a rank drop.
+- Certificates change for existing seeds, because their probes now come from a mixed copy of the seed. `U`, `S`, and `V` stay the same to rounding, unless a column had to be replaced after a rank drop.
 - `unlearn` and `merge` are stricter in `HSKTruncatedSVD`, `HSKPCA`, and `TorchSparseStackActivationSketch`. Removing rows or tokens that are not held, and merging workers that share an ID, raise `ValueError`. After more than one batch, `unlearn` needs `row_ids`; the Torch sketch always needs `token_offset`. `HSKTruncatedSVD.merge` warns when it cannot tell whether rows overlap.
 - `TorchSparseStackActivationSketch` state from v0.3.0 is rejected, because the token hashes changed. Rebuild it from the activations.
 - An `HSKTruncatedSVD` pickled by v0.3.0 needs explicit `row_ids` from then on, and refuses `unlearn` if it uses `row_buckets`.
@@ -25,6 +25,7 @@ A bugfix release. Most of these bugs returned a wrong answer, or hid a failure, 
 
 ### Fixed
 - **Certificates:** with `seed=7`, the probes were the same random vectors as the test matrix, which could certify a wrong factorization as exact. `residual_spectral_estimate` had the same flaw at seed 11, and columns replaced after a rank drop could repeat the test matrix.
+- **SVD of rank-deficient matrices:** the native backend could crash the process, or return NaN or wrong factors, on some matrices whose inner SVD has 16 or more columns. The cause was a bug in Eigen 3.4.0; wheels and extensions now use Eigen 3.4.1. If you build from source, use 3.4.1 too.
 - **Hybrid sketch files:** state written by the NumPy backend opened under the native backend, and the reverse, and decoded to garbage. `HSKPCA` pickled under one backend and used under the other had the same problem.
 - **Row IDs in `HSKTruncatedSVD` and `HSKPCA`:** rows added after `unlearn` landed on live rows, and merging two workers with default IDs added their rows together.
 - **Row folding:** with `row_buckets`, dense rows that all fell in different buckets were stored in the wrong ones, so `unlearn` and mixed dense/sparse updates did not match.

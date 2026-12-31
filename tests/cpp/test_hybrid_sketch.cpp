@@ -786,7 +786,7 @@ int main() {
       hsk::detail::fill_gaussian_splitmix64(G.data(), static_cast<std::size_t>(G.size()), seed);
       return G;
     };
-    auto op_norm = [](const MatrixXd& M) { return Eigen::BDCSVD<MatrixXd>(M).singularValues()(0); };
+    auto op_norm = [](const MatrixXd& M) { return Eigen::JacobiSVD<MatrixXd>(M).singularValues()(0); };
     auto close = [](double got, double want) { return std::abs(got - want) <= 1e-9 * std::abs(want); };
     const MatrixXd slow = hsk::detail::orth(gaussian(90, 70, 1001)) *
                           hsk::VectorXd::LinSpaced(70, 30.0, 1.0).asDiagonal() *
@@ -814,6 +814,21 @@ int main() {
       const MatrixXd g = gaussian(200, 1, seed);
       HSK_CHECK((Q.transpose() * g).norm() < 0.5 * g.norm());
       HSK_CHECK((Q.transpose() * Q - MatrixXd::Identity(2, 2)).norm() < 1e-12);
+    }
+
+    // Eigen before 3.4.1 crashes, or returns NaN or wrong factors, for about 1% of these rank-deficient matrices.
+    for (std::uint64_t base = 0; base < 10; ++base) {
+      const MatrixXd full = hsk::detail::orth(gaussian(90, 70, 1001 + 10 * base)) *
+                            hsk::VectorXd::LinSpaced(70, 30.0, 1.0).asDiagonal() *
+                            hsk::detail::orth(gaussian(70, 70, 1002 + 10 * base)).transpose();
+      for (bk.seed = 0; bk.seed < 64; ++bk.seed) {
+        const MatrixXd V = hsk::block_krylov_svd(full, bk).V;
+        const MatrixXd M = full - (full * V) * V.transpose();
+        MatrixXd Us, Vs;
+        hsk::VectorXd S;
+        hsk::detail::compute_thin_svd(M, S, Us, Vs);
+        HSK_CHECK((Us * S.asDiagonal() * Vs.transpose() - M).norm() <= 1e-12 * M.norm());
+      }
     }
 
     // Row 9: non-finite state is never finalized, loaded or merged, and a refused merge changes nothing.

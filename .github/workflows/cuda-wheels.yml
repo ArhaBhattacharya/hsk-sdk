@@ -42,11 +42,11 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
 
-      - name: Clone Eigen 3.4.0
+      - name: Clone Eigen 3.4.1
         shell: bash
         run: |
           rm -rf /tmp/eigen
-          git clone --depth 1 --branch 3.4.0 https://gitlab.com/libeigen/eigen.git /tmp/eigen
+          git clone --depth 1 --branch 3.4.1 https://gitlab.com/libeigen/eigen.git /tmp/eigen
 
       - name: Write wheel ABI audit script
         shell: bash
