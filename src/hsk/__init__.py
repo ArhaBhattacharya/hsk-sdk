@@ -5,5 +5,5 @@ from . import nystrom
 from .nystrom import *  # noqa: F401, F403
 from .nystrom import __all__ as _nystrom_all
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __all__ = list(_engine_all) + list(_nystrom_all)

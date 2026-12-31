@@ -244,7 +244,7 @@ jobs:
           import hsk
           from service import engine
 
-          assert hsk.__version__ == "0.3.0", f"Expected 0.3.0, got {hsk.__version__}"
+          assert hsk.__version__ == "0.3.1", f"Expected 0.3.1, got {hsk.__version__}"
           assert hsk.BACKEND == "native", f"Expected native backend, got {hsk.BACKEND}"
           pkg_dir = pathlib.Path(hsk.__file__).parent
           assert (pkg_dir / "py.typed").is_file(), "Missing py.typed in installed hsk package"

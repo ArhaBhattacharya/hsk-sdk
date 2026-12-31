@@ -1,4 +1,4 @@
-# `hsk-sdk` Documentation & API Reference (`v0.3.0`)
+# `hsk-sdk` Documentation & API Reference (`v0.3.1`)
 
 `hsk-sdk` documentation is split by module:
 

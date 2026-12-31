@@ -4,6 +4,10 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 using namespace hsk;
 using Row = detail::RowMatXd;
@@ -240,6 +244,73 @@ int main(int argc, char** argv) {
               r_mix.col_status[2] == PcgStatus::Breakdown,
               "F5 batched Converged + ZeroRhs + Breakdown precedence");
     }
+    // v0.3.1 regressions, one numbered row per fix.
+    {
+      // Row 5: the reported residual is that of the returned alpha, not CG's running estimate.
+      const Index n = 300;
+      Row X = data(n, 3, 905);
+      MatrixXd B = data(n, 3, 906);
+      B.col(1) *= 1e-150;
+      NystromConfig cfg;
+      cfg.rank = 40;
+      auto f = implicit_nystrom_fit(X.data(), n, 3, cfg);
+      bool any_missed = false;
+      for (double lam : {1e-4, 1e-6, 1e-8}) {
+        for (const NystromFactors* fac : {static_cast<const NystromFactors*>(nullptr), static_cast<const NystromFactors*>(&f)}) {
+          MatrixXd alpha(n, 3), Y(n, 3);
+          auto r = nystrom_pcg_solve_batched(KernelType::RBF, X.data(), n, 3, cfg.gamma, lam, B, alpha, fac, 1e-10, 3000);
+          implicit_kernel_matmul(KernelType::RBF, X.data(), n, X.data(), n, 3, cfg.gamma, alpha, Y);
+          for (std::size_t j = 0; j < 3; ++j) {
+            const Index c = static_cast<Index>(j);
+            const double got = r.col_rel_residual[j];
+            const double rel = (B.col(c) - Y.col(c) - lam * alpha.col(c)).stableNorm() / B.col(c).stableNorm();
+            require(std::abs(got - rel) <= 1e-3 * rel, "row 5: reported residual is not the true one");
+            require(r.col_status[j] == (got <= 1e-10 ? PcgStatus::Converged : PcgStatus::MaxIters), "row 5: status");
+            require(r.col_iters[j] <= r.iters && r.iters <= 3000, "row 5: iteration budget");
+            any_missed = any_missed || got > 1e-10;
+          }
+        }
+      }
+      require(any_missed, "row 5: expected at least one column past the rounding limit");
+    }
+    {
+      // Row 16: the shift is relative to K, so small kernels keep their spectrum.
+      Row X = data(120, 4, 907);
+      NystromConfig cfg;
+      cfg.kernel = KernelType::Linear;
+      cfg.rank = 4;
+      cfg.oversample = 6;
+      const VectorXd want = implicit_nystrom_fit(X.data(), 120, 4, cfg).Lambda;
+      for (int e : {-200, -27, 27}) {
+        Row S = X * std::ldexp(1., e);
+        const VectorXd got = implicit_nystrom_fit(S.data(), 120, 4, cfg).Lambda * std::ldexp(1., -2 * e);
+        require((got - want).cwiseAbs().maxCoeff() <= 1e-9 * want(0), "row 16: relative shift");
+      }
+      Row zero = Row::Zero(30, 3);
+      auto f = implicit_nystrom_fit(zero.data(), 30, 3, cfg);
+      require(f.Lambda.isZero(0.) && (f.U.transpose() * f.U - MatrixXd::Identity(4, 4)).norm() < 1e-12,
+              "row 16: zero kernel");
+    }
+#if !defined(_WIN32)
+    {
+      // Row 12: a forked child inherits the worker list but not the threads.
+      set_num_threads(4);
+      std::atomic<int> count{0};
+      detail::parallel_for(8, [&](int) { ++count; });
+      const pid_t child = fork();
+      if (child == 0) {
+        alarm(20);  // turns a deadlock into a failure
+        detail::parallel_for(8, [&](int) { ++count; });
+        _exit(count == 16 ? 0 : 1);
+      }
+      int status = 0;
+      require(child > 0 && waitpid(child, &status, 0) == child, "row 12: fork");
+      require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "row 12: worker pool after fork");
+      detail::parallel_for(8, [&](int) { ++count; });
+      require(count == 16, "row 12: the parent keeps its pool");
+      set_num_threads(1);
+    }
+#endif
     std::cout << "Nystrom adversarial, factor validation, concurrency and determinism checks passed\n";
     return 0;
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

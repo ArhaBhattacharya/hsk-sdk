@@ -7,14 +7,15 @@
 //                              upper-triangular tiles and applies each tile and its transpose.
 //   * implicit_nystrom_fit   : Frangella-Tropp-Udell randomized Nystrom:
 //                              Omega = orth(G), G from fill_gaussian_splitmix64(seed)
-//                              Y = K Omega,  nu = max(1e-14, shift_eps * ||Y||_F),  Y_nu = Y + nu Omega
+//                              Y = K Omega,  nu = shift_eps * ||Y||_F,  Y_nu = Y + nu Omega
 //                              B = Omega^T Y_nu = R^T R (Cholesky, adaptive jitter applied to
 //                              BOTH B and Y_nu), C = Y_nu R^{-1} = U S V^T,
 //                              K ~= U diag(max(0, S^2 - nu_total)) U^T.
 //   * nystrom_pcg_solve[_batched] : CG on (K + lambda I) alpha = b with the Nystrom
 //                              preconditioner P^{-1} = (lambda_k + lambda) U (Lambda + lambda I)^{-1} U^T
-//                              + (I - U U^T); scale-invariant rz_init guards and per-column
-//                              active masking for multi-RHS.
+//                              + (I - U U^T); scale-invariant rz_init guards, per-column active
+//                              masking for multi-RHS, and restarts from the true residual, which
+//                              is also what the results report.
 //   * implicit_kernel_predict: Yhat = K(X_test, X_train) * alpha (strict shape checks).
 //
 // Data layout: feature matrices X are row-major (rows x d) contiguous float64; Omega / Y / B /
@@ -60,10 +61,10 @@ enum class PcgStatus : int { Converged = 0, MaxIters = 1, ZeroRhs = 2, Breakdown
 
 struct PcgResult {
   int iters = 0;
-  double rel_residual = 0.0;               // max over active columns (batched)
+  double rel_residual = 0.0;               // max over columns
   PcgStatus status = PcgStatus::MaxIters;  // aggregate status across columns
   std::vector<int> col_iters;              // per-column (batched / single)
-  std::vector<double> col_rel_residual;    // per-column
+  std::vector<double> col_rel_residual;    // per-column true ||b - (K + lambda I) alpha|| / ||b||
   std::vector<PcgStatus> col_status;       // per-column status
 };
 
@@ -252,9 +253,18 @@ inline NystromFactors implicit_nystrom_fit(const double* X, Index n, Index d,
   work.matmul(Omega, Y, k_tile);
   if (!Y.allFinite()) throw std::invalid_argument("implicit_nystrom_fit: sketch overflowed / non-finite");
 
-  const double shift = cfg.shift_eps * Y.stableNorm();
-  if (!std::isfinite(shift)) throw std::invalid_argument("implicit_nystrom_fit: shift overflowed / non-finite");
-  const double nu_base = std::max(1e-14, shift);
+  const double y_norm = Y.stableNorm();
+  const double nu_base = cfg.shift_eps * y_norm;
+  if (!std::isfinite(y_norm) || !std::isfinite(nu_base))
+    throw std::invalid_argument("implicit_nystrom_fit: shift overflowed / non-finite");
+  if (y_norm == 0.0) {  // zero kernel: nothing to factor, and no scale to shift by
+    NystromFactors zero;
+    zero.n = n;
+    zero.k = k;
+    zero.U = Omega.leftCols(k);
+    zero.Lambda = VectorXd::Zero(k);
+    return zero;
+  }
   Y.noalias() += nu_base * Omega;
 
   MatrixXd B = Omega.transpose() * Y;
@@ -266,7 +276,7 @@ inline NystromFactors implicit_nystrom_fit(const double* X, Index n, Index d,
   for (int attempt = 0; attempt < 4; ++attempt) {
     MatrixXd Bj = B;
     if (attempt > 0) {
-      jitter = (attempt == 1) ? std::max(1e-12, nu_base) : (jitter * 100.0);
+      jitter = (attempt == 1) ? std::max(1e-12 * y_norm, nu_base) : (jitter * 100.0);
       Bj.diagonal().array() += jitter;
     }
     Eigen::LLT<MatrixXd> llt(Bj);
@@ -330,6 +340,11 @@ inline void check_factors(const NystromFactors* f, Index n, const char* who) {
   check_factors(&view, n, who);
 }
 
+// CG updates its residual by recursion, and rounding makes that drift below the true residual.
+// A column that passes on the recursion but fails the check restarts from its true residual;
+// past the first restart or two only the rounding limit is left, so this stays small.
+constexpr int kPcgMaxRestarts = 3;
+
 // Multi-RHS Nystrom-PCG: (K + lambda I) Alpha[:, j] = B[:, j] for every column j, with
 // per-column convergence masking (converged / zero / breakdown columns stop updating).
 inline PcgResult nystrom_pcg_solve_view(KernelType kt, const double* X, Index n, Index d,
@@ -390,151 +405,128 @@ inline PcgResult nystrom_pcg_solve_view(KernelType kt, const double* X, Index n,
     T.array().colwise() *= pc_weight.array();
     out.noalias() += *pc_U * T;
   };
+  auto apply_operator = [&](const MatrixXd& in, MatrixXd& out) {
+    work.matmul(in, out, k_tile);
+    out.noalias() += lambda * in;
+  };
+  auto col_dots = [](const MatrixXd& x, const MatrixXd& y) -> VectorXd {
+    return (x.array() * y.array()).colwise().sum().transpose();
+  };
 
-  Alpha.setZero();
-  // Column-wise normalization R = B / ||b_j|| keeps r^T z representable for extreme scales
-  // (e.g. ||b|| ~ 1e-200 would underflow r^T z to 0); Alpha is rescaled at the end (exact by linearity).
+  using Mask = Eigen::Array<bool, Eigen::Dynamic, 1>;
   const VectorXd b_norm = B.colwise().stableNorm().transpose();  // under/overflow-safe
-  MatrixXd R(n, num_rhs), Z, P, Ap(n, num_rhs);
-  for (Index j = 0; j < num_rhs; ++j) {
-    if (b_norm(j) > 0.0) R.col(j) = B.col(j) / b_norm(j);
-    else R.col(j).setZero();
-  }
-  struct Rescale {
-    Eigen::Ref<MatrixXd>& A;
-    const VectorXd& s;
-    ~Rescale() { for (Index j = 0; j < A.cols(); ++j) if (s(j) > 0.0) A.col(j) *= s(j); }
-  } rescale{Alpha, b_norm};
-  std::vector<int> active(static_cast<std::size_t>(num_rhs), 0);
+  const Mask nonzero = b_norm.array() > 0.0;
+  const VectorXd unit = nonzero.select(b_norm, VectorXd::Ones(num_rhs));
+  // Column-wise normalization R = B / ||b_j|| keeps r^T z representable for extreme scales
+  // (e.g. ||b|| ~ 1e-200 would underflow r^T z to 0).
+  MatrixXd R = (B.array().rowwise() / unit.transpose().array()).matrix();
+  MatrixXd A = MatrixXd::Zero(n, num_rhs);  // running answer for the normalized columns
+  MatrixXd Z, P, Ap(n, num_rhs), V, T;
+  Alpha.setZero();                          // best checked answer, in the caller's units
+
   PcgResult res;
   res.col_iters.assign(static_cast<std::size_t>(num_rhs), 0);
-  res.col_rel_residual.assign(static_cast<std::size_t>(num_rhs), 0.0);
-  res.col_status.assign(static_cast<std::size_t>(num_rhs), PcgStatus::MaxIters);
-  bool any_active = false;
-  for (Index j = 0; j < num_rhs; ++j) {
-    const std::size_t js = static_cast<std::size_t>(j);
-    if (b_norm(j) > 0.0) {
-      active[js] = 1;
-      res.col_rel_residual[js] = 1.0;
-      any_active = true;
-    } else {
-      res.col_status[js] = PcgStatus::ZeroRhs;
-    }
-  }
-  if (!any_active) {
-    res.status = PcgStatus::ZeroRhs;
-    return res;
-  }
+  res.col_status.assign(static_cast<std::size_t>(num_rhs), PcgStatus::ZeroRhs);
+  VectorXd col_rel = nonzero.cast<double>().matrix();  // exact while Alpha is 0
+  Mask active = nonzero, passed(num_rhs), broke = Mask::Constant(num_rhs, false);
 
-  apply_precond(R, Z);
-  VectorXd rz_old = (R.array() * Z.array()).colwise().sum().transpose();
-  // Very ill-conditioned projections can lose positivity through cancellation. Restart
-  // with identity before the first iteration, including non-finite / nonpositive rz.
-  bool unsafe_pc = use_pc && pc_weight.minCoeff() < 32 * std::numeric_limits<double>::epsilon();
-  for (Index j = 0; j < num_rhs; ++j)
-    if (b_norm(j) > 0.0 && (!(rz_old(j) > 0.0) || !std::isfinite(rz_old(j)))) unsafe_pc = true;
-  if (unsafe_pc) {
-    use_pc = false;
-    Z = R;
-    rz_old = R.colwise().squaredNorm().transpose();
-  }
-  P = Z;
-  const VectorXd rz_init = rz_old.cwiseAbs();
-  res.rel_residual = 1.0;
-
-  for (int it = 1; it <= max_iters; ++it) {
-    any_active = false;
-    for (Index j = 0; j < num_rhs; ++j) {
-      const std::size_t js = static_cast<std::size_t>(j);
-      auto& a = active[js];
-      if (a && (!std::isfinite(rz_old(j)) || !(rz_old(j) > 0.0) || rz_old(j) <= 1e-30 * rz_init(j))) {
-        a = 0;
-        res.col_status[js] = PcgStatus::Breakdown;
-      }
-      if (a) any_active = true;
-    }
-    if (!any_active) break;
-
-    work.matmul(P, Ap, k_tile);
-    Ap.noalias() += lambda * P;
-    const VectorXd pAp = (P.array() * Ap.array()).colwise().sum().transpose();
-
-    any_active = false;
-    for (Index j = 0; j < num_rhs; ++j) {
-      const std::size_t js = static_cast<std::size_t>(j);
-      auto& a = active[js];
-      if (!a) continue;
-      if (!(pAp(j) > 0.0) || !std::isfinite(pAp(j))) {  // operator-scale invariant breakdown test
-        a = 0;
-        res.col_status[js] = PcgStatus::Breakdown;
-        continue;
-      }
-      const double step = rz_old(j) / pAp(j);
-      if (!std::isfinite(step)) {
-        a = 0;
-        res.col_status[js] = PcgStatus::Breakdown;
-        continue;
-      }
-      Alpha.col(j).noalias() += step * P.col(j);
-      R.col(j).noalias() -= step * Ap.col(j);
-      any_active = true;
-    }
-    if (!any_active) break;
-
-    res.iters = it;
-    double max_rel = 0.0;
-    any_active = false;
-    for (Index j = 0; j < num_rhs; ++j) {
-      const std::size_t js = static_cast<std::size_t>(j);
-      if (b_norm(j) > 0.0) {
-        if (active[js]) {
-          const double rel = R.col(j).norm();  // already relative (normalized RHS)
-          res.col_rel_residual[js] = rel;
-          res.col_iters[js] = it;
-          if (!std::isfinite(rel)) {
-            active[js] = 0;
-            res.col_status[js] = PcgStatus::Breakdown;
-          } else if (rel <= tol) {
-            active[js] = 0;
-            res.col_status[js] = PcgStatus::Converged;
-          }
-        }
-      }
-      max_rel = std::max(max_rel, res.col_rel_residual[js]);
-      if (active[js]) any_active = true;
-    }
-    res.rel_residual = max_rel;
-    if (!any_active) break;
-
+  for (int cycle = 0; cycle <= kPcgMaxRestarts; ++cycle) {
     apply_precond(R, Z);
-    const VectorXd rz_new = (R.array() * Z.array()).colwise().sum().transpose();
+    VectorXd rz_old = col_dots(R, Z);
+    if (cycle == 0) {
+      // Very ill-conditioned projections can lose positivity through cancellation. Restart
+      // with identity before the first iteration, including non-finite / nonpositive rz.
+      bool unsafe_pc = use_pc && pc_weight.minCoeff() < 32 * std::numeric_limits<double>::epsilon();
+      for (Index j = 0; j < num_rhs; ++j)
+        if (active(j) && (!(rz_old(j) > 0.0) || !std::isfinite(rz_old(j)))) unsafe_pc = true;
+      if (unsafe_pc) {
+        use_pc = false;
+        Z = R;
+        rz_old = col_dots(R, R);
+      }
+    }
+    P = Z;
+    const VectorXd rz_init = rz_old.cwiseAbs();
+    passed.setConstant(false);  // met tol on the recursion
+    const int first_iter = res.iters;
+    while (res.iters < max_iters) {
+      for (Index j = 0; j < num_rhs; ++j) {
+        active(j) = active(j) && std::isfinite(rz_old(j)) && rz_old(j) > 0.0 &&
+                    rz_old(j) > 1e-30 * rz_init(j);
+        if (!active(j)) P.col(j).setZero();  // may hold inf / nan, which matmul rejects for all columns
+      }
+      if (!active.any()) break;
+      apply_operator(P, Ap);
+      const VectorXd pAp = col_dots(P, Ap);
+      bool moved = false;
+      for (Index j = 0; j < num_rhs; ++j) {
+        if (!active(j)) continue;
+        const double step = rz_old(j) / pAp(j);
+        active(j) = pAp(j) > 0.0 && std::isfinite(pAp(j)) && std::isfinite(step);
+        if (!active(j)) continue;
+        moved = true;
+        A.col(j).noalias() += step * P.col(j);
+        R.col(j).noalias() -= step * Ap.col(j);
+        ++res.col_iters[static_cast<std::size_t>(j)];
+        const double cur = R.col(j).norm();  // already relative (normalized RHS)
+        passed(j) = cur <= tol;
+        active(j) = std::isfinite(cur) && cur > tol;
+      }
+      if (moved) ++res.iters;
+      if (!active.any()) break;
+      apply_precond(R, Z);
+      const VectorXd rz_new = col_dots(R, Z);
+      for (Index j = 0; j < num_rhs; ++j) {
+        if (!active(j)) continue;
+        P.col(j) = Z.col(j) + (rz_new(j) / rz_old(j)) * P.col(j);
+        rz_old(j) = rz_new(j);
+      }
+    }
+
+    if (cycle == 0) broke = nonzero && !active && !passed;
+    if (res.iters == first_iter) break;  // nothing moved: the last verdict stands
+    // Judge the vector the caller will receive, not the recursion.
+    V = (A.array().rowwise() * unit.transpose().array()).matrix();
     for (Index j = 0; j < num_rhs; ++j) {
-      if (!active[static_cast<std::size_t>(j)]) continue;
-      const double beta = rz_new(j) / rz_old(j);
-      P.col(j) = Z.col(j) + beta * P.col(j);
-      rz_old(j) = rz_new(j);
+      if (V.col(j).allFinite()) continue;
+      broke(j) = true;
+      V.col(j).setZero();  // never hand back inf / nan; 0 has residual 1
+    }
+    apply_operator(V, Ap);
+    T = B - Ap;
+    for (Index j = 0; j < num_rhs; ++j) {
+      if (!nonzero(j)) continue;
+      double rel = T.col(j).stableNorm() / unit(j);
+      if (!std::isfinite(rel)) {
+        broke(j) = true;
+        rel = std::numeric_limits<double>::infinity();
+      }
+      active(j) = passed(j) && !broke(j) && rel > tol && (cycle == 0 || rel <= 0.5 * col_rel(j));
+      // CG lowers the energy norm, so its first answer is kept even if the residual grew.
+      if (cycle == 0 || rel < col_rel(j)) {
+        Alpha.col(j) = V.col(j);
+        col_rel(j) = rel;
+      }
+    }
+    if (res.iters >= max_iters || !active.any()) break;
+    for (Index j = 0; j < num_rhs; ++j) {
+      if (active(j)) R.col(j) = T.col(j) / unit(j);
+      else R.col(j).setZero();
     }
   }
 
   for (Index j = 0; j < num_rhs; ++j) {
-    const std::size_t js = static_cast<std::size_t>(j);
-    if (active[js] && res.col_rel_residual[js] <= tol) {
-      res.col_status[js] = PcgStatus::Converged;
-    }
+    if (!nonzero(j)) continue;
+    res.col_status[static_cast<std::size_t>(j)] = col_rel(j) <= tol ? PcgStatus::Converged
+                                                  : broke(j)        ? PcgStatus::Breakdown
+                                                                    : PcgStatus::MaxIters;
   }
-  bool any_breakdown = false;
-  bool any_max_iters = false;
-  bool all_zero = true;
-  for (Index j = 0; j < num_rhs; ++j) {
-    const PcgStatus st = res.col_status[static_cast<std::size_t>(j)];
-    if (st == PcgStatus::Breakdown) any_breakdown = true;
-    else if (st == PcgStatus::MaxIters) any_max_iters = true;
-    if (st != PcgStatus::ZeroRhs) all_zero = false;
-  }
-  if (any_breakdown) res.status = PcgStatus::Breakdown;
-  else if (any_max_iters) res.status = PcgStatus::MaxIters;
-  else if (all_zero) res.status = PcgStatus::ZeroRhs;
-  else res.status = PcgStatus::Converged;
+  res.col_rel_residual.assign(col_rel.data(), col_rel.data() + num_rhs);
+  res.rel_residual = col_rel.maxCoeff();
+  res.status = PcgStatus::ZeroRhs;
+  for (PcgStatus st : {PcgStatus::Converged, PcgStatus::MaxIters, PcgStatus::Breakdown})  // worst last
+    if (std::find(res.col_status.begin(), res.col_status.end(), st) != res.col_status.end())
+      res.status = st;
   return res;
 }
 

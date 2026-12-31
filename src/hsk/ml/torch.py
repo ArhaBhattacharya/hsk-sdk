@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import math
+import operator
 from contextlib import nullcontext
 from typing import Iterable, Literal
 
@@ -11,6 +12,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import IterableDataset, get_worker_info
+
+from ._ids import IdLedger
 
 __all__ = [
     "rbf_kernel_matmul",
@@ -27,6 +30,15 @@ def _from_device_tensor(value):
     return torch.from_dlpack(value)
 
 
+def _autocast_off(device: torch.device):
+    dev = device.type if device.type in ("cuda", "cpu") else "cpu"
+    if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
+        return torch.amp.autocast(dev, enabled=False)
+    if hasattr(torch, "autocast"):
+        return torch.autocast(device_type=dev, enabled=False)
+    return nullcontext()
+
+
 class RBFKernelMatmul(torch.autograd.Function):
     @staticmethod
     def forward(ctx, X_A, Omega, X_B, gamma, self_kernel: bool, k_tile: int):
@@ -35,19 +47,28 @@ class RBFKernelMatmul(torch.autograd.Function):
         xa = X_A.detach().contiguous()
         xb = None if self_kernel else X_B.detach().contiguous()
         omega = Omega.detach().mT.contiguous().mT
+        gamma_value = float(gamma.detach().item())
         out = cuda.kernel_matmul(
-            xa, omega, xb, "rbf", float(gamma.detach().item()), int(k_tile),
+            xa, omega, xb, "rbf", gamma_value, int(k_tile),
             return_device=True, compute_dtype="float32" if xa.dtype == torch.float32 else "float64")
         ctx.cuda = cuda
         ctx.self_kernel = bool(self_kernel)
         ctx.k_tile = int(k_tile)
-        ctx.gamma = gamma
+        # The value, not the tensor: changing gamma in place before backward() must not change the VJP.
+        ctx.gamma_value = gamma_value
+        ctx.gamma_dtype, ctx.gamma_device = gamma.dtype, gamma.device
         ctx.save_for_backward(xa, omega, None if X_B is None else X_B.detach())
         out_t = _from_device_tensor(out)
         return out_t
 
     @staticmethod
     def backward(ctx, grad_output):
+        # Grad mode is only on here under create_graph=True. once_differentiable misses the case where
+        # the loss has other differentiable terms, and the second derivative is then silently wrong.
+        if torch.is_grad_enabled():
+            raise RuntimeError(
+                "double backward is not supported by the CUDA RBF kernel; use create_graph=False, "
+                "or CPU tensors, whose PyTorch path supports higher derivatives")
         xa, omega, xb_saved = ctx.saved_tensors
         xa = xa.detach()
         omega = omega.detach()
@@ -55,17 +76,26 @@ class RBFKernelMatmul(torch.autograd.Function):
         h = grad_output.detach().mT.contiguous().mT
         dtype = "float32" if xa.dtype == torch.float32 else "float64"
         da, db, dom, dg = ctx.cuda.rbf_vjp(
-            xa, omega, h, xb, float(ctx.gamma.detach().item()), ctx.k_tile,
+            xa, omega, h, xb, ctx.gamma_value, ctx.k_tile,
             compute_dtype=dtype, return_device=True)
         da_t = _from_device_tensor(da)
         db_t = None if db is None else _from_device_tensor(db)
         dom_t = _from_device_tensor(dom)
-        return da_t, dom_t, db_t if not ctx.self_kernel else None, torch.as_tensor(dg, dtype=ctx.gamma.dtype, device=ctx.gamma.device), None, None
+        dg_t = torch.as_tensor(dg, dtype=ctx.gamma_dtype, device=ctx.gamma_device)
+        return da_t, dom_t, db_t if not ctx.self_kernel else None, dg_t, None, None
 
 
 def rbf_kernel_matmul(X_A: torch.Tensor, Omega: torch.Tensor, X_B: torch.Tensor | None = None,
                       *, gamma: float | torch.Tensor = 0.05, k_tile: int = 1024) -> torch.Tensor:
-    """Compute ``exp(-gamma ||x-y||²) @ Omega`` with PyTorch gradients."""
+    """Compute ``exp(-gamma ||x-y||²) @ Omega`` with PyTorch gradients.
+
+    CUDA tensors use the ``hsk_cuda`` kernel, which supports first-order gradients only; its errors,
+    including out-of-memory, reach the caller. Other inputs, and CUDA tensors when the extension is
+    not installed, use plain PyTorch in tiles of at most ``k_tile x k_tile``.
+    """
+    k_tile = operator.index(k_tile)
+    if k_tile < 1:
+        raise ValueError("k_tile must be >= 1")
     if X_A.ndim != 2 or Omega.ndim not in (1, 2):
         raise ValueError("X_A must be 2-D and Omega must be 1-D or 2-D")
     self_kernel = X_B is None
@@ -84,22 +114,36 @@ def rbf_kernel_matmul(X_A: torch.Tensor, Omega: torch.Tensor, X_B: torch.Tensor 
         and X_A.device == Omega.device == xb.device
     )
     if can_cuda:
+        from hsk import engine
         try:
-            from hsk import engine
             engine._get_cuda_module()
-            out = RBFKernelMatmul.apply(X_A, om, xb, gamma_t.reshape(()), self_kernel, int(k_tile))
-        except RuntimeError:
-            out = _rbf_matmul_torch(X_A, om, xb, gamma_t)
+        except RuntimeError:  # extension not installed
+            can_cuda = False
+    if can_cuda:
+        # Outside the try: a kernel error must not turn into a silent dense fallback.
+        out = RBFKernelMatmul.apply(X_A, om, xb, gamma_t.reshape(()), self_kernel, k_tile)
     else:
-        out = _rbf_matmul_torch(X_A, om, xb, gamma_t)
+        out = _rbf_matmul_torch(X_A, om, xb, gamma_t, k_tile)
     return out[:, 0] if vector else out
 
 
-def _rbf_matmul_torch(X_A, Omega, X_B, gamma):
-    xa = X_A[:, None, :]
-    xb = X_B[None, :, :]
-    dist2 = ((xa - xb) ** 2).sum(dim=-1)
-    return torch.exp(-gamma * dist2) @ Omega
+def _rbf_matmul_torch(X_A, Omega, X_B, gamma, k_tile: int = 1024):
+    """RBF product in plain PyTorch, k_tile² kernel entries at a time (autograd keeps all m x n)."""
+    dtype = torch.promote_types(X_A.dtype, X_B.dtype)
+    wide = torch.promote_types(dtype, torch.float32)
+    # A common shift leaves distances alone and keeps ||x||² + ||y||² - 2xy accurate far from the origin.
+    shift = X_B.detach().to(wide).mean(dim=0)
+    xa, xb = X_A.to(wide) - shift, X_B.to(wide) - shift
+    na, nb = (xa * xa).sum(dim=1, keepdim=True), (xb * xb).sum(dim=1)
+    rows = []
+    for i in range(0, xa.shape[0], k_tile):
+        acc = 0.0
+        for j in range(0, xb.shape[0], k_tile):
+            with _autocast_off(xa.device):  # a half-precision product would cancel to noise here
+                dist2 = na[i:i + k_tile] + nb[j:j + k_tile] - 2.0 * (xa[i:i + k_tile] @ xb[j:j + k_tile].mT)
+            acc = acc + torch.exp(-gamma * dist2).to(dtype) @ Omega[j:j + k_tile]
+        rows.append(acc)
+    return torch.cat(rows)
 
 
 def _torch_rsvd(
@@ -536,8 +580,30 @@ def build_warmstart_projection(V, mean=None, freeze: bool = False) -> nn.Linear:
     return layer
 
 
+def _i64(v: int) -> int:
+    """The int64 with the same 64 bits as `v` (PyTorch has no complete uint64 arithmetic)."""
+    v &= 0xFFFFFFFFFFFFFFFF
+    return v - (1 << 64) if v >> 63 else v
+
+
+def _splitmix64(z: torch.Tensor) -> torch.Tensor:
+    """``engine._splitmix64`` on int64 tensors: products wrap, and right shifts are masked to be logical."""
+    z = z + _i64(0x9E3779B97F4A7C15)
+    z = (z ^ ((z >> 30) & ((1 << 34) - 1))) * _i64(0xBF58476D1CE4E5B9)
+    z = (z ^ ((z >> 27) & ((1 << 37) - 1))) * _i64(0x94D049BB133111EB)
+    return z ^ ((z >> 31) & ((1 << 33) - 1))
+
+
 class TorchSparseStackActivationSketch:
-    """Pure-PyTorch SparseStack activation sketch via index_add_ with autocast disabled."""
+    """Pure-PyTorch SparseStack activation sketch via index_add_ with autocast disabled.
+
+    Every token has a global integer ID, and its hashes depend only on that ID and the seed, so the
+    sketch does not depend on how the data was batched or on which device it was built. Workers
+    that will be merged must use distinct IDs (`token_offset`).
+    """
+
+    #: Version of the token hashes. v0.3.0 (version 1) seeded a generator per batch instead.
+    HASH_VERSION = 2
 
     def __init__(
         self,
@@ -566,9 +632,11 @@ class TorchSparseStackActivationSketch:
 
         self.sketch = torch.zeros((self.sketch_size, self.in_features), device=self.device, dtype=self.dtype)
         self.device = self.sketch.device
-        self.n_tokens: int = 0
-        self._token_cursor: int = 0
-        self._version: int = 0
+        self.n_tokens: int = 0            # tokens currently held
+        self._token_cursor: int = 0       # one past the highest ID ever used; unlearn never lowers it
+        self._live = IdLedger()           # token ID -> weight held
+        self._hash_version: int = self.HASH_VERSION
+        self._version: int = 0            # mutation counter, for the whitener cache
         self._whitener_cache_key: tuple[int, torch.dtype, torch.device] | None = None
         self._whitener_cache: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self._inv_sqrt_zeta = 1.0 / math.sqrt(self.zeta)
@@ -581,6 +649,8 @@ class TorchSparseStackActivationSketch:
             self._block_sizes.append(bt)
             self._block_offsets.append(off)
             off += bt
+        steps = torch.tensor([_i64((t + 1) * 0xBF58476D1CE4E5B9) for t in range(self.zeta)], dtype=torch.int64)
+        self._row_seeds: list[int] = _splitmix64(steps ^ _i64(self.seed)).tolist()
 
     def _bump_version(self) -> None:
         self._version += 1
@@ -610,15 +680,12 @@ class TorchSparseStackActivationSketch:
     def _batch_hashes(
         self, n_rows: int, token_offset: int, t: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        gen = torch.Generator(device=self.device)
-        batch_seed = (self.seed ^ ((token_offset + 1) * 0x9E3779B97F4A7C15) ^ (t * 0xBF58476D1CE4E5B9)) & 0x7FFFFFFFFFFFFFFF
-        gen.manual_seed(batch_seed)
-        bt = self._block_sizes[t]
-        off = self._block_offsets[t]
-        buckets = torch.randint(0, bt, (n_rows,), generator=gen, device=self.device, dtype=torch.int64) + off
-        signs_bit = torch.randint(0, 2, (n_rows,), generator=gen, device=self.device, dtype=torch.int64)
-        signs = (signs_bit.to(dtype=self.dtype) * 2.0) - 1.0
-        return buckets, signs
+        dev = self.device if self.device.type in ("cpu", "cuda") else torch.device("cpu")
+        ids = torch.arange(token_offset, token_offset + n_rows, dtype=torch.int64, device=dev)
+        h = _splitmix64((ids * _i64(0x9E3779B97F4A7C15)) ^ self._row_seeds[t])
+        buckets = ((((h >> 32) & 0xFFFFFFFF) * self._block_sizes[t]) >> 32) + self._block_offsets[t]
+        signs = 1.0 - 2.0 * (h & 1).to(self.dtype)
+        return buckets.to(self.device), signs.to(self.device)
 
     def update(
         self,
@@ -628,62 +695,79 @@ class TorchSparseStackActivationSketch:
         token_offset: int | None = None,
         check_finite: bool = True,
     ) -> None:
+        """Add ``scale * x``. Token ``i`` of the batch gets the global ID ``token_offset + i``.
+
+        The default offset continues after the highest ID used so far. A negative `scale` takes
+        weight away from tokens added earlier, and needs the `token_offset` they were added with.
+        """
         s = float(scale)
         if not math.isfinite(s):
             raise ValueError("scale must be finite")
+        if token_offset is None and s < 0.0:
+            raise ValueError("a negative scale removes tokens, so it needs their token_offset")
+        self._apply(x, s, self._token_cursor if token_offset is None else token_offset, check_finite)
+
+    def unlearn(
+        self,
+        x: torch.Tensor,
+        *,
+        token_offset: int,
+        check_finite: bool = True,
+    ) -> None:
+        """Remove tokens that were added with scale 1. `token_offset` is the ID of the first row of `x`."""
+        self._apply(x, -1.0, token_offset, check_finite, remove_all=True)
+
+    def _apply(self, x, s: float, token_offset: int, check_finite: bool, remove_all: bool = False) -> None:
         if x.ndim < 2 or x.shape[-1] != self.in_features:
             raise ValueError(f"Expected activation tensor with last dim {self.in_features}")
+        off = operator.index(token_offset)
         x_2d = x.reshape(-1, self.in_features)
         n_rows = int(x_2d.shape[0])
+        if off < 0 or off + n_rows >= 1 << 63:
+            raise ValueError("token IDs must be in [0, 2**63 - 1)")
         if n_rows == 0:
             return
         if check_finite and not torch.isfinite(x_2d).all():
             raise ValueError("Activation tensor contains non-finite values")
         if s == 0.0:
             return
+        ids = range(off, off + n_rows)
+        held = self._live.weights(ids)
+        if s > 0.0 and held.any():
+            raise ValueError(
+                f"token IDs [{off}, {off + n_rows}) overlap tokens that are already in the sketch; "
+                "give every token its own ID with token_offset")
+        if s < 0.0 and ((held != -s) if remove_all else (held < -s)).any():
+            raise ValueError(
+                f"token IDs [{off}, {off + n_rows}) are not all live with weight {-s:g}: remove tokens "
+                "with the token_offset and scale they were added with")
 
-        tok_off = self._token_cursor if token_offset is None else int(token_offset)
-        autocast_dev = self.device.type if self.device.type in ("cuda", "cpu") else "cpu"
-        if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
-            ctx = torch.amp.autocast(autocast_dev, enabled=False)
-        elif hasattr(torch, "autocast"):
-            ctx = torch.autocast(device_type=autocast_dev, enabled=False)
-        else:
-            ctx = nullcontext()
-        with ctx:
+        with _autocast_off(self.device):
             x_acc = x_2d.detach().to(device=self.device, dtype=self.dtype)
             coeff = s * self._inv_sqrt_zeta
             for t in range(self.zeta):
-                buckets, signs = self._batch_hashes(n_rows, tok_off, t)
+                buckets, signs = self._batch_hashes(n_rows, off, t)
                 self.sketch.index_add_(0, buckets, x_acc * (signs[:, None] * coeff))
 
-        if token_offset is None and s > 0.0:
-            self._token_cursor += n_rows
-            self.n_tokens += n_rows
+        self._live.add(ids, s)
+        self._token_cursor = max(self._token_cursor, off + n_rows)
+        self.n_tokens = self.n_tokens + n_rows if s > 0.0 else self._live.count()
         self._bump_version()
 
-    def unlearn(
-        self,
-        x: torch.Tensor,
-        *,
-        token_offset: int = 0,
-        check_finite: bool = True,
-    ) -> None:
-        self.update(x, scale=-1.0, token_offset=token_offset, check_finite=check_finite)
-        n_rows = int(x.reshape(-1, self.in_features).shape[0])
-        self.n_tokens = max(0, self.n_tokens - n_rows)
-
     def merge(self, other: "TorchSparseStackActivationSketch") -> "TorchSparseStackActivationSketch":
+        """Add another worker's sketch. The two must hold different token IDs."""
         if not isinstance(other, TorchSparseStackActivationSketch):
             raise TypeError("other must be a TorchSparseStackActivationSketch")
-        if (self.in_features, self.sketch_size, self.zeta, self.seed) != (
-            other.in_features,
-            other.sketch_size,
-            other.zeta,
-            other.seed,
-        ):
+        if self._params() != other._params():
             raise ValueError("Incompatible activation sketch parameters")
+        shared = self._live.first_shared(other._live)
+        if shared is not None:
+            raise ValueError(
+                f"token IDs overlap: both sketches hold token {shared}. Give each worker its own "
+                "token_offset range in update()")
         self.sketch += other.sketch.to(device=self.device, dtype=self.dtype)
+        self._live.update(other._live)
+        self._token_cursor = max(self._token_cursor, other._token_cursor)
         self.n_tokens += other.n_tokens
         self._bump_version()
         return self
@@ -692,7 +776,53 @@ class TorchSparseStackActivationSketch:
         self.sketch.zero_()
         self.n_tokens = 0
         self._token_cursor = 0
+        self._live = IdLedger()
         self._bump_version()
+
+    def _params(self) -> tuple[int, int, int, int]:
+        return self.in_features, self.sketch_size, self.zeta, self.seed
+
+    @classmethod
+    def _check_hash_version(cls, version) -> None:
+        if version != cls.HASH_VERSION:
+            raise ValueError(
+                f"activation-sketch state has token-hash version {version!r}, expected {cls.HASH_VERSION}. "
+                "State saved by v0.3.0 (untagged) used different hashes and cannot be continued; "
+                "rebuild it from the activations")
+
+    def state_dict(self) -> dict:
+        """Versioned state, made of tensors and integers (loadable with ``weights_only=True``)."""
+        pos, weight = self._live.compact()
+        return {
+            "hash_version": self._hash_version,
+            "in_features": self.in_features,
+            "sketch_size": self.sketch_size,
+            "zeta": self.zeta,
+            "seed": self.seed,
+            "sketch": self.sketch.detach().clone(),
+            "token_cursor": self._token_cursor,
+            "live_pos": torch.from_numpy(pos.astype(np.int64)),
+            "live_weight": torch.from_numpy(weight.copy()),
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        """Replace the contents with `state`. The sketch parameters must match."""
+        self._check_hash_version(state.get("hash_version"))
+        if self._params() != tuple(state[k] for k in ("in_features", "sketch_size", "zeta", "seed")):
+            raise ValueError("Incompatible activation sketch parameters")
+        sketch = state["sketch"]
+        if sketch.shape != self.sketch.shape:
+            raise ValueError(f"sketch must have shape {tuple(self.sketch.shape)}")
+        live = IdLedger.from_arrays(state["live_pos"].cpu().numpy(), state["live_weight"].cpu().numpy())
+        self.sketch.copy_(sketch)
+        self._live = live
+        self._token_cursor = int(state["token_cursor"])
+        self.n_tokens = live.count()
+        self._bump_version()
+
+    def __setstate__(self, state: dict) -> None:
+        self._check_hash_version(state.get("_hash_version"))
+        self.__dict__.update(state)
 
     def gram(self) -> torch.Tensor:
         return self.sketch.T @ self.sketch

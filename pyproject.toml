@@ -16,7 +16,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "hsk-sdk"
-version = "0.3.0"
+version = "0.3.1"
 description = "Streaming, mergeable, zero-copy low-rank sketches (CountSketch + SRHT) with a native Eigen core"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

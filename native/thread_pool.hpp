@@ -12,6 +12,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 
 namespace hsk {
 namespace detail {
@@ -126,7 +129,16 @@ class thread_pool {
   int tasks_ = 0, count_ = 1, remaining_ = 0;
   bool stopping_ = false;
 };
-inline thread_pool& shared_thread_pool() { static thread_pool pool; return pool; }
+// Never destroyed: at process exit Windows has already killed the workers, and joining them can hang.
+// A forked child gets a new pool, because it inherits the worker list but not the threads.
+inline thread_pool& shared_thread_pool() {
+  static thread_pool* pool = new thread_pool;
+#if !defined(_WIN32)
+  static const int registered = pthread_atfork(nullptr, nullptr, [] { pool = new thread_pool; });
+  if (registered != 0) throw std::runtime_error("thread_pool: pthread_atfork failed");
+#endif
+  return *pool;
+}
 }  // namespace detail
 
 inline int get_num_threads() { return detail::thread_count().load(std::memory_order_relaxed); }

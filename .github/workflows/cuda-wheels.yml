@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Git tag or branch to build (e.g. v0.3.0)"
+        description: "Git tag or branch to build (e.g. v0.3.1)"
         required: true
-        default: "v0.3.0"
+        default: "v0.3.1"
         type: string
 
 permissions:
@@ -159,8 +159,15 @@ jobs:
           ls -lh *.whl
           sha256sum *.whl | tee SHA256SUMS-cuda.txt
 
+      - name: Name the artifact (names cannot contain the "/" of a branch)
+        id: artifact
+        shell: bash
+        env:
+          REF: ${{ inputs.ref }}
+        run: echo "name=cuda-wheels-${REF//\//-}" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: cuda-wheels-${{ inputs.ref }}
+          name: ${{ steps.artifact.outputs.name }}
           path: dist-cuda/*
           if-no-files-found: error

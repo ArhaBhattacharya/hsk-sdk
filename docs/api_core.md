@@ -47,6 +47,7 @@ Single-pass, turnstile (insert/delete), mergeable low-rank matrix sketch.
 * **w** : *ndarray of shape (s, n)* â€” Read-only view (or host download on CUDA) of $W = \Psi A$.
 * **blob_size** : *int* â€” Serialized `HSK2` byte length (`96 + 8*(l*m + s*n)`).
 * **last_diagnostics** : *SketchDiagnostics or None* â€” Diagnostics from the most recent `finalize()` call (cleared on mutation).
+* **rng** : *str* — Generator behind the test matrices: `"pcg64"` for hybrid sketches on the NumPy backend, otherwise `"splitmix64"`. `yt` and `w` only mean something together with the test matrices that made them, so state can only move between sketches with the same `rng`. `sketch_family="sparsestack"` is always `"splitmix64"` and portable between backends.
 
 ### Methods
 
@@ -56,19 +57,19 @@ Single-pass, turnstile (insert/delete), mergeable low-rank matrix sketch.
 | `update_csr` | `(A, scale=1.0)` | Ingest a SciPy CSR matrix/array of shape `(m, n)`. Zero-copy when dtypes match. |
 | `update_dense` | `(D, scale=1.0)` | Ingest a full `(m, n)` dense array (`float32`/`float64`, C or Fortran order) through contiguous buffer views without a conversion copy. |
 | `update_dense_block` | `(D, row_offset=0, col_offset=0, scale=1.0)` | Ingest a 2-D dense sub-block at `(row_offset, col_offset)`. No intermediate transpose. |
-| `merge` | `(other)` | Add `other` into `self` in-place. All sketch parameters and family must match. |
-| `set_state` | `(yt, w)` | Validate shapes `(l, m)` and `(s, n)` and finiteness, replace internal `yt` and `w` state, and clear `last_diagnostics` (on `device="cuda"`, packs via `HSK1` and requires the native CPU backend). |
+| `merge` | `(other)` | Add `other` into `self` in-place. All sketch parameters, the family and the `rng` must match, and the sum must be finite. Otherwise it raises and `self` is unchanged. |
+| `set_state` | `(yt, w, *, rng=None)` | Validate shapes `(l, m)` and `(s, n)` and finiteness, replace internal `yt` and `w` state, and clear `last_diagnostics` (on `device="cuda"`, packs via `HSK2` and requires the native CPU backend). Arrays cannot carry their `rng`, so pass the source sketch's `rng` to have it checked. |
 | `clear` | `()` | Zero out `yt` and `w`. |
 | `memory_bytes` | `() -> int` | Return in-RAM sketch state size in bytes (`8 * (l * m + s * n)`). |
-| `finalize` | `(k, *, rcond=None) -> SketchSVDResult` | Compute approximate top-$k$ SVD. `k` is clamped to `min(rank, l)`. Returns `SketchSVDResult(U, S, V, diagnostics=...)` where **`V` has shape `(n, k)`** (not $V^\top$). |
+| `finalize` | `(k, *, rcond=None) -> SketchSVDResult` | Compute approximate top-$k$ SVD. `k` is clamped to `min(rank, l)`. Returns `SketchSVDResult(U, S, V, diagnostics=...)` where **`V` has shape `(n, k)`** (not $V^\top$). Raises `ValueError` if the state is not finite. |
 | `to_bytes` | `() -> bytes` | Serialize to a 96-byte-header `HSK2` blob (native/CUDA only). |
 | `write_into` | `(buf) -> int` | Write an `HSK2` blob into a writable buffer; the buffer must expose contiguous memory. |
-| `load_bytes` | `(data)` | Verify checksum and replace state from `HSK2` or legacy `HSK1` data. |
-| `merge_bytes` | `(data)` | Verify checksum and merge a compatible `HSK2` or legacy `HSK1` blob. |
+| `load_bytes` | `(data)` | Verify checksum and finiteness, then replace state from `HSK2` or legacy `HSK1` data. |
+| `merge_bytes` | `(data)` | Verify checksum and finiteness, then merge a compatible `HSK2` or legacy `HSK1` blob. |
 | `from_bytes` | `(data)` *(classmethod)* | Deserialize `HSK2` or legacy `HSK1` into a new `StreamingSketch`. |
 | `inspect_bytes` | `(data) -> dict` *(staticmethod)* | Inspect an `HSK2` or `HSK1` header without checking its payload checksum (native CPU only). |
-| `create_memmap` | `(path, m, n, rank, oversample=10, core_factor=4.0, c_factor=8.0, seed=0xC0FFEE, *, overwrite=False)` *(classmethod)* | Create disk-backed `<path>.yt.f64`, `<path>.w.f64`, `a companion metadata file`. |
-| `open_memmap` | `(path, mode="r+")` *(classmethod)* | Re-attach to memmap files (`"r+"` persists, `"c"` is copy-on-write). |
+| `create_memmap` | `(path, m, n, rank, oversample=10, core_factor=4.0, c_factor=8.0, seed=0xC0FFEE, *, overwrite=False)` *(classmethod)* | Create disk-backed `<path>.yt.f64`, `<path>.w.f64`, and a companion metadata file, which also records the `rng`. |
+| `open_memmap` | `(path, mode="r+", *, rng=None)` *(classmethod)* | Re-attach to memmap files (`"r+"` persists, `"c"` is copy-on-write). A hybrid sketch only opens under the backend that made it; anything else raises `ValueError`. Hybrid files written before v0.3.1 do not record their `rng`, so pass `rng="pcg64"` if the NumPy backend made them or `rng="splitmix64"` if the native backend did. |
 | `flush` | `()` | Flush attached `np.memmap` backing files (`yt`, `w`) to disk. |
 | `close` | `()` | Flush attached memmap backing files (`flush()`); also called automatically on exit when used as a `with` context manager. |
 
@@ -115,13 +116,13 @@ Certified multi-pass randomized SVD via Block Krylov (or subspace iteration) wit
 * **A** : *ndarray, scipy.sparse matrix/array, LinearOperator, callable pair, or re-readable chunk iterable*
   * **Dense / CSR:** Zero-copy `float32`/`float64` ingestion. On CPU, falls back to exact thin SVD if `rank + oversample >= min(m, n)`.
   * **Callable pair:** `(matvec, rmatvec)` where each callable accepts a vector and returns the corresponding product; requires `shape=(m, n)`.
-  * **Chunk iterable:** Re-readable iterable (not a single-shot generator) yielding 2-D dense/sparse row blocks or `(rows, cols, vals)` COO tuples.
+  * **Chunk iterable:** Re-readable iterable (not a single-shot generator) yielding 2-D dense/sparse row blocks or `(rows, cols, vals)` COO tuples. Every pass must return the same data; a pass with a different number of rows (or COO entries) raises `ValueError`.
   * *Note:* `device="cuda"` supports dense, CSR, or row-block chunk iterables via a 2-slot pinned ring buffer.
 * **rank** : *int* â€” Target rank ($\ge 1$).
 * **oversample** : *int, default=10* â€” Oversampling count ($\ge 0$).
 * **power_iters** : *int, default=2* â€” Number of Krylov/subspace steps $q \ge 0$.
 * **c_factor** : *float, default=8.0* â€” CountSketch width factor (used only when `test_matrix="hsk"`).
-* **seed** : *int, default=42* â€” 64-bit RNG seed.
+* **seed** : *int, default=42* â€” 64-bit RNG seed. The certificate draws its probes from a mixed copy of the seed, so they are independent of the test matrix for every seed.
 * **method** : *{"krylov", "subspace"}, default="krylov"* â€” Block Krylov stacks all $q$ blocks; `"subspace"` keeps only the final block.
 * **test_matrix** : *{"gaussian", "rademacher", "hsk"}, default="gaussian"* â€” Initial test matrix distribution.
 * **init_sketch** : *StreamingSketch, optional* â€” Warm-start right singular subspace from an existing sketch.
@@ -163,7 +164,7 @@ Doubles rank starting from $k=8$ until the residual error is $\le \tau_{\mathrm{
 
 * **rigorous=False** *(default)*: Stops using `residual_spectral_estimate` (tight power-iteration estimate).
 * **rigorous=True**: Stops using the conservative HMT upper bound `bound`.
-* **Returns:** `AdaptiveSVDResult(U, S, V, bound, est, norm)`.
+* **Returns:** `AdaptiveSVDResult(U, S, V, bound, est, norm)`. If `max_rank` is reached before the target, the result is still returned, with a `RuntimeWarning`. Compare `est` (or `bound` when `rigorous=True`) with `rel_tol * norm`.
 
 ---
 
@@ -190,21 +191,22 @@ class hsk.RollingFactorStream(
 
 Sliding-window streaming SVD over the last `window` COO ticks with automatic turnstile retraction (`-vals`) and spectral residual anomaly scoring.
 
-* **`push(rows, cols, vals) -> float`**: Scores the incoming batch against the *prior* window's top-`score_rank` column space as $\sqrt{\Vert (I - U U^\top) B \Vert_F^2 / \Vert B \Vert_F^2} \in [0, 1]$ (`NaN` if window or batch is empty), ingests the batch, and retracts expired ticks.
-* **`rebuild()`**: Recomputes the sketch from the retained window deque to clear accumulated floating-point drift (triggered automatically every `rebuild_every` expired ticks if $\gt 0$).
+* **`push(rows, cols, vals) -> float`**: Scores the incoming batch against the *prior* window's top-`score_rank` column space as $\sqrt{\Vert (I - U U^\top) B \Vert_F^2 / \Vert B \Vert_F^2} \in [0, 1]$ (`NaN` if window or batch is empty), ingests the batch, and retracts expired ticks. `NaN` is reserved for a missing baseline: a score that cannot be computed raises `FloatingPointError`.
+* **`rebuild()`**: Recomputes the sketch from the retained window deque to clear accumulated floating-point drift (triggered automatically every `rebuild_every` expired ticks if $\gt 0$). A `sketch` passed to the constructor must therefore be empty.
 * **`factors(k=None)` / `singular_values(k=None)` / `anomaly_score(batch=None)`**: Access cached factors or score an external batch against a fresh subspace.
 
 ---
 
 ## `hsk.recommend_topk`, `hsk.HybridSketch` & Utilities
 
-* **`hsk.recommend_topk(U, S, V, user_ids, k=10, *, exclude_csr=None, user_bias=None, item_bias=None, global_mean=0.0, chunk_size=1024) -> tuple[ndarray, ndarray]`**: Chunked top-$k$ item scoring `(U[u] * S) @ V.T` with optional biases and seen-item masking (`-inf`). Returns `(top_items, top_scores)` of shape `(len(user_ids), min(k, n))`.
-* **`hsk.sketch_to_bytes(sk) -> bytes`**: Serialize a `StreamingSketch` to an `HSK1` binary `bytes` blob (`sk.to_bytes()`).
-* **`hsk.sketch_from_bytes(data)`**: Deserialize an `HSK1` buffer into a new `StreamingSketch` (`StreamingSketch.from_bytes(data)`).
-* **`hsk.estimate_sketch_bytes(m=None, n=None, rank=None, oversample=10, core_factor=4.0, c_factor=8.0, *, params=None, seed=None, blob=False) -> int`**: Exact RAM or `HSK1` blob byte count.
+* **`hsk.recommend_topk(U, S, V, user_ids, k=10, *, exclude_csr=None, user_bias=None, item_bias=None, global_mean=0.0, chunk_size=1024) -> tuple[ndarray, ndarray]`**: Chunked top-$k$ item scoring `(U[u] * S) @ V.T` with optional biases and seen-item masking (`-inf`). Returns `(top_items, top_scores)` of shape `(len(user_ids), min(k, n))`. If `exclude_csr` leaves a user fewer items than that, the remaining slots hold item `-1` and score `-inf`.
+* **`hsk.sketch_to_bytes(sk) -> bytes`**: Serialize a `StreamingSketch` to an `HSK2` binary `bytes` blob (`sk.to_bytes()`).
+* **`hsk.sketch_from_bytes(data)`**: Deserialize an `HSK2` or legacy `HSK1` buffer into a new `StreamingSketch` (`StreamingSketch.from_bytes(data)`).
+* **`hsk.estimate_sketch_bytes(m=None, n=None, rank=None, oversample=10, core_factor=4.0, c_factor=8.0, *, params=None, seed=None, blob=False) -> int`**: Exact RAM or `HSK2` blob byte count.
 * **`hsk.spectral_norm_estimate(A, iters=12, seed=3, *, shape=None) -> float`**
 * **`hsk.residual_norm_estimate(A, Q, r=10, seed=7, *, shape=None, right=False) -> float`**
 * **`hsk.residual_spectral_estimate(A, Q, iters=20, seed=11, *, shape=None, right=False) -> float`**
+  * `iters` and `r` must be at least 1. The two residual estimators mix `seed` before drawing from it, so it may equal the seed that produced `Q`.
 * **`hsk.fill_gaussian_splitmix64(count, seed) -> ndarray`** / **`hsk.fill_rademacher_splitmix64(count, seed, scale=1.0) -> ndarray`**: Stateless `SplitMix64` RNG generators.
 
 ### `hsk.HybridSketch`

@@ -2,6 +2,47 @@
 
 All notable changes to `hsk-sdk` are documented in this file.
 
+## [0.3.1] - 2027-01-01
+
+A bugfix release. Most of these bugs returned a wrong answer, or hid a failure, without an error.
+
+### Behavior Changes
+- Certificates change for existing seeds, because their probes now come from a mixed copy of the seed. `U`, `S`, and `V` stay the same unless a column had to be replaced after a rank drop.
+- `unlearn` and `merge` are stricter in `HSKTruncatedSVD`, `HSKPCA`, and `TorchSparseStackActivationSketch`. Removing rows or tokens that are not held, and merging workers that share an ID, raise `ValueError`. After more than one batch, `unlearn` needs `row_ids`; the Torch sketch always needs `token_offset`. `HSKTruncatedSVD.merge` warns when it cannot tell whether rows overlap.
+- `TorchSparseStackActivationSketch` state from v0.3.0 is rejected, because the token hashes changed. Rebuild it from the activations.
+- An `HSKTruncatedSVD` pickled by v0.3.0 needs explicit `row_ids` from then on, and refuses `unlearn` if it uses `row_buckets`.
+- Hybrid memmap sketches from before v0.3.1 do not record which backend made them. Open them with `rng="pcg64"` (NumPy) or `rng="splitmix64"` (native).
+- PCG reports `MAX_ITERS` in cases where v0.3.0 reported `CONVERGED` without having reached `tol`. Each solve costs one more kernel product.
+- These now raise instead of returning a plausible value: fewer than one probe or iteration in the norm estimators, chunk sources that change between passes, a non-empty `sketch` passed to `RollingFactorStream`, a non-finite drift score, `k_tile` below 1 in `rbf_kernel_matmul`, NaN passed to the native `rsvd_coo`, and finalizing, loading, or merging a sketch that is not finite.
+
+### Added
+- `StreamingSketch.rng`, and an `rng` argument on `open_memmap()` and `set_state()`.
+- `TorchSparseStackActivationSketch.state_dict()`, `load_state_dict()`, and `HASH_VERSION`.
+
+### Changed
+- DuckDB `hsk_sketch_svd` and `hsk_sketch_svd_list` reuse cached test matrices, so scanning many sketches with equal parameters builds them once.
+- `docs/installation.md` lists `nvidia-cusparse-cu12`, which `hsk_cuda` links directly.
+
+### Fixed
+- **Certificates:** with `seed=7`, the probes were the same random vectors as the test matrix, which could certify a wrong factorization as exact. `residual_spectral_estimate` had the same flaw at seed 11, and columns replaced after a rank drop could repeat the test matrix.
+- **Hybrid sketch files:** state written by the NumPy backend opened under the native backend, and the reverse, and decoded to garbage. `HSKPCA` pickled under one backend and used under the other had the same problem.
+- **Row IDs in `HSKTruncatedSVD` and `HSKPCA`:** rows added after `unlearn` landed on live rows, and merging two workers with default IDs added their rows together.
+- **Row folding:** with `row_buckets`, dense rows that all fell in different buckets were stored in the wrong ones, so `unlearn` and mixed dense/sparse updates did not match.
+- **`TorchSparseStackActivationSketch`:** token hashes depended on batch boundaries and on the device, so merging and unlearning gave wrong Gram matrices.
+- **PCG (CPU, NumPy, CUDA):** `CONVERGED` is now decided on the true residual, with up to 3 restarts from it.
+- **`rbf_kernel_matmul`:** `gamma` is captured in the forward pass, a double backward raises on CUDA, CUDA errors such as out-of-memory are no longer replaced by a dense fallback, and the PyTorch path works in tiles.
+- **Atomic updates:** a batch rejected for NaN or infinity by the scikit-learn estimators no longer leaves its first rows in the sketch.
+- **`HSKDriftDetector`:** anomalies near the floating-point limit scored 0. They are now scored correctly.
+- **Extreme scales:** solvers and norm estimators no longer return zeros or stop early for matrices with entries near 1e-170 or 1e160.
+- **Nyström:** the shift is relative to the kernel, so kernels with very small entries keep their eigenvalues.
+- **`adaptive_rsvd`** warns when `max_rank` is reached before the target.
+- **`recommend_topk`** fills slots it cannot fill with item `-1` and score `-inf`. It used to return excluded items.
+- **Native worker pool:** it survives `fork()`, and no longer blocks interpreter exit on Windows (MinGW builds).
+- **CUDA:** the dense staging buffer is kept per device.
+
+### Removed
+- The unused CUDA preview kernels.
+
 ## [0.3.0] - 2026-12-30
 
 ### Breaking Changes

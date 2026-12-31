@@ -384,7 +384,7 @@ jobs:
                   -n hsk \
                   -p "$DDB_PLATFORM" \
                   -dv v1.2.0 \
-                  -ev v0.3.0 \
+                  -ev v0.3.1 \
                   --abi-type C_STRUCT \
                   -o "dist-ext/hsk-${EXT_LABEL}.duckdb_extension"
               '
@@ -414,7 +414,7 @@ jobs:
               -n hsk \
               -p "$DDB_PLATFORM" \
               -dv v1.2.0 \
-              -ev v0.3.0 \
+              -ev v0.3.1 \
               --abi-type C_STRUCT \
               -o "dist-ext/hsk-${{ matrix.label }}.duckdb_extension"
           else

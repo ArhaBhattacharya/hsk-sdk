@@ -12,6 +12,10 @@ Where `hsk-sdk` is heading, in priority order, along with what is deliberately n
 
 ---
 
+## Shipped in v0.3.1
+
+- Bugfix release: certificate probes independent of the test matrix for every seed, row and token IDs tracked across `merge` and `unlearn`, PCG convergence decided on the true residual, and atomic rejection of non-finite input. See [CHANGELOG.md](CHANGELOG.md).
+
 ## Shipped in v0.3.0
 
 - Unified 96-byte `HSK2` serialization across CPU, CUDA, and DuckDB, with automatic read-only `HSK1` compatibility and cross-family merge rejection. Pure SparseStack is available across backends with `zeta` values 4 or 6.

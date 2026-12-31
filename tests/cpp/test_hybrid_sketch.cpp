@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -776,6 +777,141 @@ int main() {
     const SvdResult svd_sp_imp = hsk::block_krylov_svd(sp_cview, copts, nullptr, &mu_sp);
     HSK_CHECK((svd_sp_imp.S - svd_sp_exp.S).cwiseAbs().maxCoeff() < 1e-10);
     HSK_CHECK((svd_sp_imp.V * svd_sp_imp.V.transpose() - svd_sp_exp.V * svd_sp_exp.V.transpose()).norm() < 1e-10);
+  }
+
+  // 12. v0.3.1 regressions, one numbered row per fix
+  {
+    auto gaussian = [](Index r, Index c, std::uint64_t seed) {
+      MatrixXd G(r, c);
+      hsk::detail::fill_gaussian_splitmix64(G.data(), static_cast<std::size_t>(G.size()), seed);
+      return G;
+    };
+    auto op_norm = [](const MatrixXd& M) { return Eigen::BDCSVD<MatrixXd>(M).singularValues()(0); };
+    auto close = [](double got, double want) { return std::abs(got - want) <= 1e-9 * std::abs(want); };
+    const MatrixXd slow = hsk::detail::orth(gaussian(90, 70, 1001)) *
+                          hsk::VectorXd::LinSpaced(70, 30.0, 1.0).asDiagonal() *
+                          hsk::detail::orth(gaussian(70, 70, 1002)).transpose();
+
+    // Row 1: the bound must hold for every seed, also when solver and estimator are given the same one.
+    hsk::BlockKrylovOptions bk;
+    bk.rank = 12;
+    bk.oversample = 0;
+    bk.power_iters = 0;
+    for (std::uint64_t seed = 0; seed < 64; ++seed) {
+      bk.seed = seed;
+      const SvdResult r = hsk::block_krylov_svd(slow, bk);
+      const double left = op_norm(slow - r.U * (r.U.transpose() * slow));
+      const double right = op_norm(slow - (slow * r.V) * r.V.transpose());
+      HSK_CHECK(hsk::residual_norm_estimate(slow, r.U, 10, seed) >= left);
+      HSK_CHECK(hsk::residual_norm_estimate_right(slow, r.V, 10, seed) >= right);
+      HSK_CHECK(hsk::residual_spectral_estimate(slow, r.U, 1, seed) > 0.1 * left);
+      HSK_CHECK(hsk::residual_spectral_estimate_right(slow, r.V, 1, seed) > 0.1 * right);
+    }
+    // Row 1: with the salt of step 0, the first dropped column was replaced by test-matrix column 0.
+    for (std::uint64_t seed : {0ULL, 7ULL, 42ULL}) {
+      MatrixXd Z = MatrixXd::Zero(200, 2), Q;
+      hsk::detail::guarded_orth_against(Z, MatrixXd(200, 0), 0, 1e-13, seed ^ 0x9E3779B97F4A7C15ULL, Q);
+      const MatrixXd g = gaussian(200, 1, seed);
+      HSK_CHECK((Q.transpose() * g).norm() < 0.5 * g.norm());
+      HSK_CHECK((Q.transpose() * Q - MatrixXd::Identity(2, 2)).norm() < 1e-12);
+    }
+
+    // Row 9: non-finite state is never finalized, loaded or merged, and a refused merge changes nothing.
+    StreamingLowRank good(20, 12, 3);
+    good.update_dense(gaussian(20, 12, 5));
+    const MatrixXd yt_ok = good.yt(), w_ok = good.w();
+    MatrixXd w_huge = w_ok;
+    w_huge(w_huge.rows() - 1, w_huge.cols() - 1) = 1.7e308;  // finite, but doubling it is not
+    StreamingLowRank a = good, b = good;
+    a.set_state(yt_ok, w_huge);
+    b.set_state(yt_ok, w_huge);
+    const std::vector<std::uint8_t> b1 = b.serialize(), b2 = b.serialize_v2();
+    HSK_CHECK(throws_type<std::invalid_argument>([&]() { a.merge(b); }));
+    for (const auto& huge : {b1, b2}) {
+      HSK_CHECK(throws_type<std::invalid_argument>([&]() { a.merge_from_buffer(huge.data(), huge.size()); }));
+      std::vector<std::uint8_t> out(huge.size());
+      HSK_CHECK(throws_type<std::invalid_argument>([&]() {
+        StreamingLowRank::merge_buffers(huge.data(), huge.size(), huge.data(), huge.size(), out.data(), out.size());
+      }));
+    }
+    HSK_CHECK(a.yt() == yt_ok && a.w() == w_huge);
+    const std::size_t payload = static_cast<std::size_t>(yt_ok.size() + w_ok.size());
+    for (std::size_t at : {std::size_t{0}, payload - 1}) {
+      std::vector<std::uint8_t> bad = good.serialize();  // NaN payload under a valid checksum
+      std::memcpy(bad.data() + hsk::detail::kHeaderBytes + 8 * at, &nan_v, 8);
+      auto header = hsk::detail::read_header(bad.data(), bad.size());
+      header.checksum = hsk::detail::checksum_bytes(bad.data() + hsk::detail::kHeaderBytes, payload);
+      hsk::detail::write_header(bad.data(), header);
+      StreamingLowRank::verify_buffer(bad.data(), bad.size());
+      HSK_CHECK(throws_type<std::invalid_argument>([&]() { StreamingLowRank::deserialize(bad); }));
+      HSK_CHECK(throws_type<std::invalid_argument>([&]() { good.merge_from_buffer(bad.data(), bad.size()); }));
+    }
+    StreamingLowRank overflowed(20, 12, 3);
+    for (int i = 0; i < 64; ++i) overflowed.update(0, 0, 1.7e308);
+    HSK_CHECK(!overflowed.yt().allFinite() || !overflowed.w().allFinite());
+    HSK_CHECK(throws_type<std::invalid_argument>([&]() { overflowed.finalize(2); }));
+    HSK_CHECK(throws_type<std::invalid_argument>([&]() { good.merge(overflowed); }));
+    HSK_CHECK(good.yt() == yt_ok && good.w() == w_ok);
+
+    // Row 13: every result scales with A, also where squares of its entries overflow or vanish.
+    const MatrixXd A1 = slow.topLeftCorner(40, 30);
+    const hsk::VectorXd mean1 = A1.colwise().mean().transpose();
+    const MatrixXd Qb = hsk::detail::orth(A1.leftCols(5));
+    const MatrixXd Vb = hsk::detail::orth(A1.topRows(5).transpose());
+    hsk::RsvdOptions ro;
+    ro.rank = 5;
+    bk.rank = 5;
+    bk.oversample = 3;
+    bk.power_iters = 2;
+    std::vector<std::int64_t> ip{0}, ix;
+    for (Index i = 0; i < 40; ++i) {
+      for (Index j = 0; j < 30; ++j) ix.push_back(j);
+      ip.push_back(static_cast<std::int64_t>(ix.size()));
+    }
+    auto summary = [&](double s) {  // every scalar result on A1 * s, divided by s
+      const MatrixXd As = A1 * s;
+      const hsk::VectorXd mean = mean1 * s;
+      const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> Ar = As;
+      const hsk::CsrMatView<std::int64_t, double> csr{40, 30, ip.data(), ix.data(), Ar.data(), ix.size()};
+      const hsk::StridedDenseView<double> view{As.data(), 40, 30, 1, 40};
+      const hsk::SpMat sparse = As.sparseView();
+      StreamingLowRank sk(40, 30, 5);
+      sk.update_dense(As);
+      std::vector<double> out{
+          hsk::spectral_norm_estimate(As), hsk::spectral_norm_estimate(csr),
+          hsk::residual_norm_estimate(As, Qb), hsk::residual_norm_estimate_right(csr, Vb),
+          hsk::residual_spectral_estimate(view, Qb), hsk::residual_spectral_estimate_right(view, Vb),
+          hsk::residual_spectral_estimate_right(csr, Vb, 20, 11, &mean),
+          hsk::residual_spectral_estimate_right(As, Vb, 20, 11, &mean)};
+      for (const SvdResult& r :
+           {hsk::block_krylov_svd(As, bk), hsk::block_krylov_svd(view, bk), hsk::block_krylov_svd(csr, bk),
+            hsk::block_krylov_svd(view, bk, nullptr, &mean), hsk::block_krylov_svd(csr, bk, nullptr, &mean),
+            hsk::rsvd(As, ro), hsk::rsvd(sparse, ro), sk.finalize(5)}) {
+        for (Index i = 0; i < r.S.size(); ++i) out.push_back(r.S(i));
+        // Reconstruct in two exact steps: U * S * V^T would overflow or vanish on the way.
+        out.push_back(op_norm(MatrixXd(As / s) - r.U * (r.S / s).asDiagonal() * r.V.transpose()) * s);
+      }
+      double est = 0.0;
+      out.push_back(static_cast<double>(hsk::adaptive_rsvd(As, 0.55, 30, ro, &est).S.size()) * s);
+      out.push_back(est);
+      for (double& v : out) v /= s;
+      return out;
+    };
+    const std::vector<double> want = summary(1.0);
+    for (double s : {1e-170, 1e-90, 1e76, 1e150}) {
+      const std::vector<double> got = summary(s);
+      HSK_CHECK(got.size() == want.size());
+      for (std::size_t i = 0; i < got.size(); ++i) HSK_CHECK(close(got[i], want[i]));
+    }
+    HSK_CHECK(hsk::block_krylov_svd(MatrixXd(MatrixXd::Zero(9, 7)), bk).S.isZero(0.0));
+
+    // Row 15: no probes or no iterations is an error, not a perfect score of 0.
+    HSK_CHECK(throws_type<std::invalid_argument>([&]() { hsk::residual_norm_estimate(A1, Qb, 0); }));
+    HSK_CHECK(throws_type<std::invalid_argument>([&]() { hsk::residual_norm_estimate_right(A1, Vb, -1); }));
+    HSK_CHECK(throws_type<std::invalid_argument>([&]() { hsk::residual_spectral_estimate(A1, Qb, 0); }));
+    HSK_CHECK(throws_type<std::invalid_argument>([&]() { hsk::residual_spectral_estimate_right(A1, Vb, 0); }));
+    HSK_CHECK(throws_type<std::invalid_argument>([&]() { hsk::spectral_norm_estimate(A1, 0); }));
+    HSK_CHECK(hsk::residual_norm_estimate(MatrixXd(0, 5), MatrixXd(0, 0)) == 0.0);
   }
 
   std::cout << "test_hybrid_sketch passed\n";

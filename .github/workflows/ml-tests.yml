@@ -8,6 +8,7 @@ on:
       - "native/**"
       - "src/hsk/ml/**"
       - "tests/test_ml_*.py"
+      - "tests/test_v031_torch_regressions.py"
       - ".github/workflows/ml-tests.yml"
   pull_request:
     paths:
@@ -16,6 +17,7 @@ on:
       - "native/**"
       - "src/hsk/ml/**"
       - "tests/test_ml_*.py"
+      - "tests/test_v031_torch_regressions.py"
       - ".github/workflows/ml-tests.yml"
   workflow_dispatch:
 
@@ -59,7 +61,8 @@ jobs:
           HSK_BACKEND: native
         run: |
           python -m pytest -v -rs --junitxml=/tmp/ml-junit.xml \
-            tests/test_ml_sklearn.py tests/test_ml_torch.py tests/test_ml_connectors.py
+            tests/test_ml_sklearn.py tests/test_ml_torch.py tests/test_ml_connectors.py \
+            tests/test_v031_torch_regressions.py
           python - <<'PY'
           import xml.etree.ElementTree as ET
 

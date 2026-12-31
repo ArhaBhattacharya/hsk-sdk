@@ -29,7 +29,7 @@ python -m pip install "hsk-sdk[ml]"          # + sklearn, torch, arrow adapters
 
 Prebuilt wheels for CPython `3.11–3.15` on Linux `x86_64`/`aarch64`, Windows `x64`, and macOS Apple Silicon. No C++ compiler needed.
 
-PyPI distributes CPU wheels; prebuilt Linux CUDA wheels (`manylinux_2_34_x86_64`) are hosted on the [v0.3.0 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.3.0) — see **[Linux CUDA Wheels](docs/installation.md#linux-cuda-wheels-optional-gpu-acceleration)**.
+PyPI distributes CPU wheels; prebuilt Linux CUDA wheels (`manylinux_2_34_x86_64`) are hosted on the [v0.3.1 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.3.1) — see **[Linux CUDA Wheels](docs/installation.md#linux-cuda-wheels-optional-gpu-acceleration)**.
 
 ## Python quickstart
 
@@ -99,7 +99,7 @@ hsk.implicit_kernel_predict(X_test, X_train, alpha, ...)
 
 ## DuckDB extension (`2.0.x` LTS)
 
-Built against **DuckDB `2.0.x` LTS** (CI-verified on `duckdb==2.0.1`) via the ABI-stable **Stable C Extension API v1**. Prebuilt binaries for Windows, Linux, and macOS are attached to the [v0.3.0 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.3.0). See **[Installation Guide — DuckDB section](docs/installation.md#duckdb-extension-20x-lts)** for download, rename, and loading instructions.
+Built against **DuckDB `2.0.x` LTS** (CI-verified on `duckdb==2.0.1`) via the ABI-stable **Stable C Extension API v1**. Prebuilt binaries for Windows, Linux, and macOS are attached to the [v0.3.1 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.3.1). See **[Installation Guide — DuckDB section](docs/installation.md#duckdb-extension-20x-lts)** for download, rename, and loading instructions.
 
 ```sql
 LOAD '/path/to/hsk.duckdb_extension';
@@ -169,7 +169,7 @@ docs/api_duckdb.md                    DuckDB 2.0.x LTS Stable C API v1 SQL funct
 scripts/check_docs_api.py             public Python API documentation consistency gate
 tests/test_core_priorities.py         core regression suite
 CMakeLists.txt                        SDK, Python module, optional CUDA & standalone DuckDB targets
-pyproject.toml                        scikit-build-core wheel configuration (v0.3.0, Python >= 3.11)
+pyproject.toml                        scikit-build-core wheel configuration (v0.3.1, Python >= 3.11)
 ```
 
 ## License

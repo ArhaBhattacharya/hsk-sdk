@@ -39,7 +39,7 @@ Computes stabilized randomized NystrÃ¶m factors $K(X, X) \approx U \mathrm{dia
 * **rank** : *int, default=64* â€” Target approximation rank ($\ge 1$).
 * **oversample** : *int, default=16* â€” Sketch oversampling ($\ge 0$).
 * **power_iters** : *int, default=0* â€” Subspace power iterations for slow-decaying kernel spectra.
-* **shift_eps** : *float, default=1e-12* â€” Relative shift $\nu_{\mathrm{base}} = \max(10^{-14}, \epsilon_{\mathrm{shift}} \cdot \Vert Y \Vert_F)$ where $\epsilon_{\mathrm{shift}}$ = `shift_eps`.
+* **shift_eps** : *float, default=1e-12* â€” Relative shift $\nu_{\mathrm{base}} = \epsilon_{\mathrm{shift}} \cdot \Vert Y \Vert_F$ where $\epsilon_{\mathrm{shift}}$ = `shift_eps`.
 * **seed** : *int, default=42* â€” 64-bit `SplitMix64` seed.
 * **k_tile** : *int, default=1024* â€” Tile edge size for implicit kernel blocks.
 * **device** : *{"cpu", "cuda"}, default="cpu"* â€” Compute device.
@@ -49,7 +49,7 @@ Computes stabilized randomized NystrÃ¶m factors $K(X, X) \approx U \mathrm{dia
 * **factors** : *NystromFactors(U, Lambda, shift_used)*
   * **U** : *ndarray of shape (n, k)* â€” Orthonormal eigenvectors.
   * **Lambda** : *ndarray of shape (k,)* â€” Non-negative descending eigenvalues.
-  * **shift_used** : *float* â€” Total shift ($\nu_{\text{base}} + \text{applied Cholesky jitter}$).
+  * **shift_used** : *float* â€” Total shift ($\nu_{\text{base}} + \text{applied Cholesky jitter}$), or 0 for a zero kernel.
 
 ---
 
@@ -89,6 +89,7 @@ Solves $(K(X, X) + \lambda I) \alpha = b$ (single 1-D RHS) or $(K(X, X) + \lambd
 
 ### Notes
 
+* **`CONVERGED` means the true residual:** `rel_residual` and `col_rel_residual` are recomputed from the returned `alpha` as $\Vert b - (K + \lambda I) \alpha \Vert_2 / \Vert b \Vert_2$, which costs one extra kernel product. A column that only met `tol` on CG's running estimate restarts from its true residual, at most 3 times and within `max_iters`. If `tol` is below what `float64` can reach for the problem, the status is `MAX_ITERS` with the residual achieved. The check itself runs in `float64`: when `lam` is tiny and `alpha` is much larger than `b`, the exact residual can still be several times `tol`.
 * **Per-Column Convergence Masking:** In `nystrom_pcg_solve_batched`, columns that reach $\Vert{}r_j\Vert{}_2 / \Vert{}b_j\Vert{}_2 \le \text{tol}$, are identically zero, or hit numerical breakdown are masked out so remaining columns continue safely.
 * **Scale Invariance:** On CPU, columns are normalized by $\Vert{}b_j\Vert{}_2$ before iteration and rescaled on exit to prevent $r^\top z$ underflow/overflow at extreme scales.
 * `factors=None` runs plain conjugate gradient. Custom `(U, Lambda)` factors require finite, non-negative eigenvalues and are order-invariant. At `lam=0`, a relative positivity floor is applied to active factors.

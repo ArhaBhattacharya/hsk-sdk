@@ -107,27 +107,14 @@ void destroy_tensor_owner(void* opaque) noexcept {
     std::unique_ptr<DeviceTensorOwner> owner(static_cast<DeviceTensorOwner*>(opaque));
 }
 
-template <class T>
+// Device copies of host inputs. A buffer belongs to the device it was allocated on, so there is one
+// set per device. cudaMalloc provides alignment for every supported index and value width.
 struct HostStaging {
-    DeviceBuf<T> buffer;
-    void ensure(std::size_t count) {
-        if (buffer.size() < count) buffer.alloc(count);
-    }
+    DeviceBuf<std::uint8_t> dense, a, b, values;
 };
 
-struct ThreadStaging {
-    HostStaging<std::uint8_t> dense;
-};
-
-thread_local ThreadStaging staging;
-
-struct SparseStaging {
-    // cudaMalloc provides alignment for both supported index and value widths.
-    DeviceBuf<std::uint8_t> a, b, values;
-};
-
-SparseStaging& sparse_staging() {
-    thread_local std::unordered_map<int, SparseStaging> by_device;
+HostStaging& host_staging() {
+    thread_local std::unordered_map<int, HostStaging> by_device;
     return by_device[cuda_current_device()];
 }
 
@@ -337,12 +324,13 @@ void sketch_update_dense_host(GpuStreamingSketchHandle* handle, const void* data
     const std::size_t max_index = rows == 0 || cols == 0 ? 0 :
         static_cast<std::size_t>((rows - 1) * row_stride + (cols - 1) * col_stride + 1);
     const std::size_t bytes = mul_size_t(max_index, element_size);
+    const void* d_ptr = nullptr;
     if (bytes > 0) {
-        staging.dense.ensure(bytes);
-        HSK_CUDA_CHECK(cudaMemcpyAsync(staging.dense.buffer.get(), data, bytes,
-                                       cudaMemcpyHostToDevice, as_stream(stream)));
+        auto& buffer = host_staging().dense;
+        buffer.alloc(bytes);
+        HSK_CUDA_CHECK(cudaMemcpyAsync(buffer.get(), data, bytes, cudaMemcpyHostToDevice, as_stream(stream)));
+        d_ptr = buffer.get();
     }
-    const void* d_ptr = bytes > 0 ? static_cast<const void*>(staging.dense.buffer.get()) : nullptr;
     if (value_type == ScalarType::F32)
         handle->sketch->update_dense_block(reinterpret_cast<const float*>(d_ptr), rows, cols,
             row_stride, col_stride, row_offset, col_offset, scale, as_stream(stream));
@@ -410,7 +398,7 @@ void update_coo_host(GpuStreamingSketch& sketch, const IT* rows, const IT* cols,
     }
     if (nnz == 0 || scale == 0.0) return;
 
-    auto& buffers = sparse_staging();
+    auto& buffers = host_staging();
     StreamSyncGuard sync(stream);
     // Staging copies and kernels are ordered on the same stream.
     for (std::size_t begin = 0; begin < nnz;) {
@@ -449,7 +437,7 @@ void update_csr_host(GpuStreamingSketch& sketch, const IT* indptr, const IT* ind
     }
     if (nnz == 0 || scale == 0.0) return;
 
-    auto& buffers = sparse_staging();
+    auto& buffers = host_staging();
     std::vector<IT> local_indptr;
     auto submit = [&](const IT* ptr, std::int64_t row0, std::int64_t row_count,
                       std::size_t base, std::size_t count) {

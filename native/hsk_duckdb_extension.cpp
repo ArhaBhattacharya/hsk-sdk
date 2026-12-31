@@ -314,7 +314,7 @@ void ValidateSketchParamsAndCap(const HskAggParams &p, idx_t cap) {
     }
 }
 
-hsk::StreamingLowRank *CreateSketchFromParams(const HskAggParams &p) {
+hsk::StreamingLowRank CreateSketchFromParams(const HskAggParams &p) {
     if (p.family == hsk::SketchFamily::PureSparseStack) {
         const hsk::detail::Dims d = hsk::detail::make_dims_sparse_stack(
             p.m, p.n, p.rank, p.oversample, p.core_factor, p.zeta_omega, p.zeta_psi);
@@ -324,18 +324,17 @@ hsk::StreamingLowRank *CreateSketchFromParams(const HskAggParams &p) {
         auto psi = GetCachedSparseStackOp(
             static_cast<hsk::Index>(p.m), static_cast<hsk::Index>(d.s),
             p.zeta_psi, p.seed ^ hsk::detail::kPsiSeedSalt);
-        return new hsk::StreamingLowRank(
-            hsk::StreamingLowRank::make_sparse_stack(
-                static_cast<hsk::Index>(p.m),
-                static_cast<hsk::Index>(p.n),
-                static_cast<hsk::Index>(p.rank),
-                static_cast<hsk::Index>(p.oversample),
-                p.core_factor,
-                p.zeta_omega,
-                p.zeta_psi,
-                p.seed,
-                std::move(om),
-                std::move(psi)));
+        return hsk::StreamingLowRank::make_sparse_stack(
+            static_cast<hsk::Index>(p.m),
+            static_cast<hsk::Index>(p.n),
+            static_cast<hsk::Index>(p.rank),
+            static_cast<hsk::Index>(p.oversample),
+            p.core_factor,
+            p.zeta_omega,
+            p.zeta_psi,
+            p.seed,
+            std::move(om),
+            std::move(psi));
     }
     const hsk::detail::Dims d = hsk::detail::make_dims(
         p.m, p.n, p.rank, p.oversample, p.core_factor, p.c_factor);
@@ -345,7 +344,7 @@ hsk::StreamingLowRank *CreateSketchFromParams(const HskAggParams &p) {
     auto psi = GetCachedHybridOp(
         static_cast<hsk::Index>(p.m), static_cast<hsk::Index>(d.s),
         p.c_factor, p.seed ^ hsk::detail::kPsiSeedSalt);
-    return new hsk::StreamingLowRank(
+    return hsk::StreamingLowRank(
         static_cast<hsk::Index>(p.m),
         static_cast<hsk::Index>(p.n),
         static_cast<hsk::Index>(p.rank),
@@ -355,6 +354,25 @@ hsk::StreamingLowRank *CreateSketchFromParams(const HskAggParams &p) {
         p.seed,
         std::move(om),
         std::move(psi));
+}
+
+// Deserializes on cached operators, so a scan over many blobs with equal parameters builds them once.
+hsk::StreamingLowRank LoadSketch(const uint8_t *data, std::size_t size) {
+    return hsk::StreamingLowRank::deserialize_from_buffer(
+        data, size, [](const hsk::StreamingLowRank::BlobInfo &h) {
+            HskAggParams p;
+            p.family = h.family;
+            p.m = h.m;
+            p.n = h.n;
+            p.rank = static_cast<int32_t>(h.rank);
+            p.seed = h.seed;
+            p.oversample = static_cast<int32_t>(h.oversample);
+            p.core_factor = h.core_factor;
+            p.c_factor = h.c_factor;
+            p.zeta_omega = h.zeta_omega;
+            p.zeta_psi = h.zeta_psi;
+            return CreateSketchFromParams(p);
+        });
 }
 
 idx_t HskAggStateSize(duckdb_function_info) noexcept {
@@ -383,7 +401,7 @@ void FlushAggBatch(HskAggState &st, const std::vector<int64_t> &rows,
         return;
     }
     if (st.sketch == nullptr) {
-        st.sketch = CreateSketchFromParams(st.params);
+        st.sketch = new hsk::StreamingLowRank(CreateSketchFromParams(st.params));
     }
     st.sketch->update_coo(rows.data(), cols.data(), vals.data(), rows.size());
 }
@@ -947,7 +965,7 @@ void FlushDenseRun(HskAggState &st, const Scalar *data, idx_t run_len,
         return;
     }
     if (st.sketch == nullptr) {
-        st.sketch = CreateSketchFromParams(st.params);
+        st.sketch = new hsk::StreamingLowRank(CreateSketchFromParams(st.params));
     }
     const Eigen::Map<const Eigen::Matrix<Scalar, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>
         block(data, static_cast<hsk::Index>(run_len), static_cast<hsk::Index>(dim));
@@ -1712,8 +1730,7 @@ void HskSvdListFunc(duckdb_function_info info, duckdb_data_chunk input,
                 const auto *blob_ptr =
                     reinterpret_cast<const uint8_t *>(duckdb_string_t_data(&blobs[r]));
 
-                hsk::StreamingLowRank sk =
-                    hsk::StreamingLowRank::deserialize_from_buffer(blob_ptr, blob_len);
+                hsk::StreamingLowRank sk = LoadSketch(blob_ptr, blob_len);
                 hsk::SvdResult svd =
                     sk.finalize(static_cast<hsk::Index>(k));  // clamps min(k, min(rank, l))
 
@@ -1871,7 +1888,7 @@ void HskSvdBind(duckdb_bind_info info) noexcept {
                 throw std::invalid_argument("blob exceeds HSK_MAX_SKETCH_BYTES limit");
             }
 
-            hsk::StreamingLowRank sk = hsk::StreamingLowRank::deserialize_from_buffer(
+            hsk::StreamingLowRank sk = LoadSketch(
                 static_cast<const uint8_t *>(raw_blob.blob.data),
                 static_cast<std::size_t>(raw_blob.blob.size));
             bind_data->result = sk.finalize(static_cast<hsk::Index>(k));

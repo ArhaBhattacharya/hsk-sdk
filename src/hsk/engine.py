@@ -23,6 +23,7 @@ import json
 import math
 import os
 import sys
+import warnings
 from collections import deque
 from collections.abc import Iterable, Iterator
 from typing import Literal, NamedTuple
@@ -234,8 +235,65 @@ def _splitmix64(x: np.ndarray) -> np.ndarray:
         return x ^ (x >> _U64(31))
 
 
+_CERT_SALT = 0xC3A5C85C97CB3127      # certificate probes (same value in hybrid_sketch.hpp)
+_SPECTRAL_SALT = 0x9AE16A3B2F90404F  # residual power iteration
+
+
+def _mix_seed(seed: int, salt: int = 0) -> int:
+    """SplitMix64 of ``seed ^ salt``: a seed whose stream is unrelated to the one `seed` gives.
+
+    XOR alone is not enough. The per-column salts are XORs of the same constants, so they can cancel.
+    """
+    return int(_splitmix64(_U64((int(seed) ^ int(salt)) & 0xFFFFFFFFFFFFFFFF)))
+
+
+_SCALE_LIMIT = 2.0 ** 200  # values in [1/limit, limit] can be squared twice and summed safely
+
+
+def _peak(x) -> float:
+    """max |x| without a temporary copy. NaN if any entry is NaN."""
+    with np.errstate(invalid="ignore"):
+        return max(float(x.max(initial=0.0)), -float(x.min(initial=0.0)))
+
+
+def _pow2_scale(peak: float) -> float:
+    """A power of two near `peak` when squares of such values are unsafe, else 1. Dividing by it is exact."""
+    if peak == 0.0 or not math.isfinite(peak) or 1.0 / _SCALE_LIMIT <= peak <= _SCALE_LIMIT:
+        return 1.0
+    return math.ldexp(1.0, math.frexp(peak)[1] - 1)
+
+
+def _norm(x: np.ndarray, axis: int | None = None):
+    """np.linalg.norm (2-norm or Frobenius) whose squares cannot overflow or vanish."""
+    s = _pow2_scale(_peak(x))
+    return np.linalg.norm(x, axis=axis) if s == 1.0 else s * np.linalg.norm(x / s, axis=axis)
+
+
+def _power_sigma(matvec, rmatvec, x: np.ndarray, iters: int) -> float:
+    """Largest singular value by power iteration, normalizing after each half step.
+
+    ``||M^T M x||`` lives at the square of M's scale, which overflows (or reads as 0) near 1e±154.
+    """
+    sigma = 0.0
+    for _ in range(iters):
+        y = matvec(x)
+        ny = float(_norm(y))
+        if ny == 0.0:
+            break
+        z = rmatvec(y / ny)
+        nz = float(_norm(z))
+        if nz == 0.0:
+            break
+        sigma = math.sqrt(ny) * math.sqrt(nz)
+        x = z / nz
+    return sigma
+
+
 def fill_gaussian_splitmix64(count: int, seed: int) -> np.ndarray:
-    """Stateless counter-based SplitMix64 Box-Muller generator (bit-identical to C++/CUDA)."""
+    """Stateless counter-based SplitMix64 Box-Muller generator.
+
+    C++ and CUDA draw the same counters, but `log`, `sin` and `cos` may differ in the last bits.
+    """
     cnt = int(count)
     if cnt < 0:
         raise ValueError("count must be >= 0")
@@ -660,6 +718,7 @@ class _LinearOpAdapter:
         self.raw = A
         self.kind: str = ""
         self.can_fused_ata: bool = False
+        self.peak: float = 1.0  # max |A_ij|; stays 1 for operators, whose entries cannot be read
 
         if isinstance(A, _LinearOpAdapter):
             self.kind = A.kind
@@ -672,6 +731,8 @@ class _LinearOpAdapter:
             self._dense = getattr(A, "_dense", None)
             self._chunks_iterable = getattr(A, "_chunks_iterable", None)
             self._chunk_mode = getattr(A, "_chunk_mode", None)
+            self._coo_entries = getattr(A, "_coo_entries", 0)
+            self.peak = A.peak
             if shape is not None and tuple(shape) != self.shape:
                 raise ValueError(f"{caller}: shape {shape} does not match {self.shape}")
             return
@@ -709,8 +770,8 @@ class _LinearOpAdapter:
             if data.size:
                 if ix.min() < 0 or ix.max() >= n:
                     raise IndexError(f"{caller}: column index outside [0, n)")
-                if not np.isfinite(data).all():
-                    raise ValueError(f"{caller}: non-finite values")
+            self.peak = 0.0
+            self._see(data, "non-finite values")
             self.kind = "csr"
             self.shape = (m, n)
             self._csr = (ip, ix, data, sp.csr_matrix((data, ix, ip), shape=(m, n), copy=False))
@@ -731,17 +792,25 @@ class _LinearOpAdapter:
         m, n = int(arr.shape[0]), int(arr.shape[1])
         if shape is not None and (int(shape[0]), int(shape[1])) != (m, n):
             raise ValueError(f"{caller}: shape {shape} does not match A.shape {(m, n)}")
+        self.peak = 0.0
         for r0 in range(0, m, 128):
             r1 = min(m, r0 + 128)
             for c0 in range(0, n, 512):
-                if not np.isfinite(arr[r0:r1, c0:min(n, c0 + 512)]).all():
-                    raise ValueError(f"{caller}: non-finite values")
+                self._see(arr[r0:r1, c0:min(n, c0 + 512)], "non-finite values")
         self.kind = "dense"
         self.shape = (m, n)
         self._dense = arr
         self.can_fused_ata = True
 
+    def _see(self, values: np.ndarray, error: str) -> None:
+        p = _peak(values)
+        if not math.isfinite(p):
+            raise ValueError(f"{self.caller}: {error}")
+        self.peak = max(self.peak, p)
+
     def _init_chunks(self, iterable, shape: tuple[int, int] | None, caller: str):
+        self.peak = 0.0
+        self._coo_entries = 0
         it1 = iter(iterable)
         if it1 is iterable:
             raise ValueError(f"{caller}: single-shot iterators/generators are not supported")
@@ -767,8 +836,8 @@ class _LinearOpAdapter:
                 if v.size:
                     if r.min() < 0 or r.max() >= m_req or c.min() < 0 or c.max() >= n_req:
                         raise IndexError(f"{caller}: COO index outside [0, m) x [0, n)")
-                    if not np.isfinite(v).all():
-                        raise ValueError(f"{caller}: non-finite values in COO chunk")
+                    self._see(v, "non-finite values in COO chunk")
+                    self._coo_entries += v.size
             else:
                 if mode == "coo":
                     raise ValueError(f"{caller}: cannot mix COO tuples with row-block chunks")
@@ -779,8 +848,7 @@ class _LinearOpAdapter:
                     if data.size:
                         if ix.min() < 0 or ix.max() >= bn:
                             raise IndexError(f"{caller}: column index outside [0, n)")
-                        if not np.isfinite(data).all():
-                            raise ValueError(f"{caller}: non-finite values in sparse chunk")
+                        self._see(data, "non-finite values in sparse chunk")
                 else:
                     blk = (
                         item
@@ -790,8 +858,7 @@ class _LinearOpAdapter:
                     if blk.ndim != 2:
                         raise ValueError(f"{caller}: expected 2-D row-block chunks")
                     bm, bn = int(blk.shape[0]), int(blk.shape[1])
-                    if bm > 0 and bn > 0 and not np.isfinite(blk).all():
-                        raise ValueError(f"{caller}: non-finite values in dense chunk")
+                    self._see(blk, "non-finite values in dense chunk")
                 if inferred_n is None:
                     inferred_n = bn
                 elif bn != inferred_n:
@@ -823,6 +890,46 @@ class _LinearOpAdapter:
             self.shape = (m, n)
             self._chunks_iterable = iterable
             self.can_fused_ata = True
+
+    def _row_blocks(self):
+        """One pass over the non-empty row blocks, as ``(r0, block)``. The source must still have m rows."""
+        m, r0 = self.shape[0], 0
+        for item in self._chunks_iterable:
+            if not _is_scipy_sparse(item) and not (
+                    isinstance(item, np.ndarray) and item.dtype in (np.float32, np.float64)):
+                item = np.asarray(item, dtype=np.float64)
+            bm = int(item.shape[0])
+            if 0 < bm <= m - r0:
+                yield r0, item
+            r0 += bm
+        if r0 != m:
+            raise ValueError(
+                f"{self.caller}: the chunk source returned {r0} rows on a later pass, expected {m}; "
+                "every pass must return the same rows")
+
+    def _coo_blocks(self):
+        """One pass over the non-empty COO chunks, as CSR. The source must still have as many entries."""
+        seen = 0
+        for r_raw, c_raw, v_raw in self._chunks_iterable:
+            r = _as_index_array(r_raw, "rows")
+            c = _as_index_array(c_raw, "cols")
+            v = _as_val_array(v_raw, "vals")
+            seen += v.size
+            if v.size:
+                yield sp.coo_matrix((np.asarray(v, dtype=np.float64), (r, c)), shape=self.shape).tocsr()
+        if seen != self._coo_entries:
+            raise ValueError(
+                f"{self.caller}: the COO chunk source returned {seen} entries on a later pass, expected "
+                f"{self._coo_entries}; every pass must return the same entries")
+
+    def divided_by(self, s: float):
+        """This stored matrix with every entry divided by `s`, as input for a solver."""
+        if self.kind == "dense":
+            return np.asarray(self._dense, dtype=np.float64) / s
+        if self.kind == "csr":
+            ip, ix, data, _ = self._csr
+            return sp.csr_matrix((np.asarray(data, dtype=np.float64) / s, ix, ip), shape=self.shape, copy=False)
+        return _LinearOpAdapter(_DividedChunks(self._chunks_iterable, s), shape=self.shape, caller=self.caller)
 
     def matvec(self, x: np.ndarray) -> np.ndarray:
         x1 = np.asarray(x, dtype=np.float64).ravel()
@@ -871,38 +978,23 @@ class _LinearOpAdapter:
         # chunks
         if self._chunk_mode == "coo":
             out = np.zeros((m, k), dtype=np.float64)
-            for r_raw, c_raw, v_raw in self._chunks_iterable:
-                r = _as_index_array(r_raw, "rows")
-                c = _as_index_array(c_raw, "cols")
-                v = _as_val_array(v_raw, "vals")
-                if v.size == 0:
-                    continue
-                blk = sp.coo_matrix((np.asarray(v, dtype=np.float64), (r, c)), shape=(m, n)).tocsr()
+            for blk in self._coo_blocks():
                 out += blk @ B2
             return out
         out = np.empty((m, k), dtype=np.float64)
         B_f = np.asfortranarray(B2) if _native is not None else B2
-        r0 = 0
-        for item in self._chunks_iterable:
-            if _is_scipy_sparse(item):
-                bm = int(item.shape[0])
-                if bm > 0:
-                    if _native is not None:
-                        ip, ix, data = _csr_arrays(item, bm, n, caller=self.caller)
-                        out[r0:r0 + bm] = _native.csr_matmul(bm, n, ip, ix, data, B_f, False)
-                    else:
-                        out[r0:r0 + bm] = _safe_matmul(item, B2)
-                r0 += bm
-            else:
-                blk = item if (isinstance(item, np.ndarray) and item.dtype in (np.float32, np.float64)) else np.asarray(item, dtype=np.float64)
-                bm = int(blk.shape[0])
-                if bm > 0:
-                    if _native is not None:
-                        out[r0:r0 + bm] = _native.dense_matmul(blk, B_f, False)
-                    else:
-                        out[r0:r0 + bm] = _safe_matmul(blk, B2)
-                r0 += bm
+        for r0, blk in self._row_blocks():
+            out[r0:r0 + blk.shape[0]] = self._block_matmul(blk, B_f, False)
         return out
+
+    def _block_matmul(self, blk, B_f: np.ndarray, transpose: bool) -> np.ndarray:
+        if _native is None:
+            return _safe_rmatmul(blk, B_f) if transpose else _safe_matmul(blk, B_f)
+        if _is_scipy_sparse(blk):
+            bm, n = int(blk.shape[0]), self.shape[1]
+            ip, ix, data = _csr_arrays(blk, bm, n, caller=self.caller)
+            return np.asarray(_native.csr_matmul(bm, n, ip, ix, data, B_f, transpose), dtype=np.float64)
+        return np.asarray(_native.dense_matmul(blk, B_f, transpose), dtype=np.float64)
 
     def rmatmat(self, B: np.ndarray) -> np.ndarray:
         B2 = np.asarray(B, dtype=np.float64)
@@ -931,37 +1023,12 @@ class _LinearOpAdapter:
         # chunks
         out = np.zeros((n, k), dtype=np.float64)
         if self._chunk_mode == "coo":
-            for r_raw, c_raw, v_raw in self._chunks_iterable:
-                r = _as_index_array(r_raw, "rows")
-                c = _as_index_array(c_raw, "cols")
-                v = _as_val_array(v_raw, "vals")
-                if v.size == 0:
-                    continue
-                blk = sp.coo_matrix((np.asarray(v, dtype=np.float64), (r, c)), shape=(m, n)).tocsr()
+            for blk in self._coo_blocks():
                 out += blk.T @ B2
             return out
-        r0 = 0
-        for item in self._chunks_iterable:
-            if _is_scipy_sparse(item):
-                bm = int(item.shape[0])
-                if bm > 0:
-                    B_sub = np.asfortranarray(B2[r0:r0 + bm]) if _native is not None else B2[r0:r0 + bm]
-                    if _native is not None:
-                        ip, ix, data = _csr_arrays(item, bm, n, caller=self.caller)
-                        out += _native.csr_matmul(bm, n, ip, ix, data, B_sub, True)
-                    else:
-                        out += _safe_rmatmul(item, B_sub)
-                r0 += bm
-            else:
-                blk = item if (isinstance(item, np.ndarray) and item.dtype in (np.float32, np.float64)) else np.asarray(item, dtype=np.float64)
-                bm = int(blk.shape[0])
-                if bm > 0:
-                    B_sub = np.asfortranarray(B2[r0:r0 + bm]) if _native is not None else B2[r0:r0 + bm]
-                    if _native is not None:
-                        out += _native.dense_matmul(blk, B_sub, True)
-                    else:
-                        out += _safe_rmatmul(blk, B_sub)
-                r0 += bm
+        for r0, blk in self._row_blocks():
+            B_sub = B2[r0:r0 + blk.shape[0]]
+            out += self._block_matmul(blk, np.asfortranarray(B_sub) if _native is not None else B_sub, True)
         return out
 
     def fused_ata(self, Q: np.ndarray, *, compute_frob: bool = False) -> tuple[np.ndarray, float]:
@@ -1018,12 +1085,10 @@ class _LinearOpAdapter:
             return Z_f, frob_sq
 
         assert self.kind == "chunks" and self._chunk_mode == "row_blocks"
-        for item in self._chunks_iterable:
-            if _is_scipy_sparse(item):
-                bm = int(item.shape[0])
-                if bm == 0:
-                    continue
-                ip, ix, data = _csr_arrays(item, bm, n, caller=self.caller)
+        for _, blk in self._row_blocks():
+            bm = int(blk.shape[0])
+            if _is_scipy_sparse(blk):
+                ip, ix, data = _csr_arrays(blk, bm, n, caller=self.caller)
                 if _native is not None:
                     frob_sq += float(_native.csr_fused_ata(bm, n, ip, ix, data, Q_f, Z_f, compute_frob))
                 else:
@@ -1034,10 +1099,6 @@ class _LinearOpAdapter:
                     W = csr_sub @ Q_f
                     Z_f += csr_sub.T @ W
             else:
-                blk = item if (isinstance(item, np.ndarray) and item.dtype in (np.float32, np.float64)) else np.asarray(item, dtype=np.float64)
-                bm = int(blk.shape[0])
-                if bm == 0:
-                    continue
                 if _native is not None:
                     frob_sq += float(_native.dense_fused_ata(blk, Q_f, Z_f, compute_frob))
                 elif blk.dtype == np.float64:
@@ -1093,32 +1154,32 @@ class _LinearOpAdapter:
             return
 
         if self.kind == "chunks" and self._chunk_mode == "row_blocks":
-            r0 = 0
-            for item in self._chunks_iterable:
-                if _is_scipy_sparse(item):
-                    bm = int(item.shape[0])
-                    if bm > 0:
-                        if _native is not None:
-                            ip, ix, data = _csr_arrays(item, bm, n, caller=self.caller)
-                            yield r0, np.asarray(_native.csr_matmul(bm, n, ip, ix, data, B_f, False), dtype=np.float64)
-                        else:
-                            yield r0, _safe_matmul(item, B_f)
-                    r0 += bm
-                else:
-                    blk = item if (isinstance(item, np.ndarray) and item.dtype in (np.float32, np.float64)) else np.asarray(item, dtype=np.float64)
-                    bm = int(blk.shape[0])
-                    if bm > 0:
-                        if _native is not None:
-                            yield r0, np.asarray(_native.dense_matmul(blk, B_f, False), dtype=np.float64)
-                        else:
-                            yield r0, _safe_matmul(blk, B_f)
-                    r0 += bm
+            for r0, blk in self._row_blocks():
+                yield r0, self._block_matmul(blk, B_f, False)
             return
 
         W_full = self.matmat(B_f)
         for r0 in range(0, m, row_tile):
             r1 = min(m, r0 + row_tile)
             yield r0, W_full[r0:r1]
+
+
+class _DividedChunks:
+    """Re-readable view of a chunk source with every value divided by `s`."""
+
+    def __init__(self, source, s: float):
+        self.source, self.s = source, s
+
+    def __iter__(self):
+        for item in self.source:
+            if isinstance(item, tuple) and len(item) == 3:
+                yield item[0], item[1], np.asarray(item[2], dtype=np.float64) / self.s
+            elif _is_scipy_sparse(item):
+                blk = sp.csr_matrix(item, dtype=np.float64, copy=True)
+                blk.data /= self.s
+                yield blk
+            else:
+                yield np.asarray(item, dtype=np.float64) / self.s
 
 
 def _try_native_matrix_parts(A, shape: tuple[int, int] | None, caller: str):
@@ -1161,8 +1222,14 @@ def residual_norm_estimate(
     shape: tuple[int, int] | None = None,
     right: bool = False,
 ) -> float:
-    """With prob >= 1-10^-r:  ||A - QQ^T A||_2 <= this  (HMT eq. 4.3)."""
+    """With prob >= 1-10^-r:  ||A - QQ^T A||_2 <= this  (HMT eq. 4.3).
+
+    The bound only holds if the probes are independent of Q: probes inside range(Q) would certify any
+    error as ~0. `seed` is therefore mixed first, and may equal the seed that produced Q.
+    """
     r_int = int(r)
+    if r_int < 1:
+        raise ValueError("residual_norm_estimate: r must be >= 1")
     sd = int(seed)
     if not (0 <= sd < 2**64):
         raise ValueError("residual_norm_estimate: seed must be in [0, 2**64)")
@@ -1176,9 +1243,7 @@ def residual_norm_estimate(
 
     op = A if isinstance(A, _LinearOpAdapter) else _LinearOpAdapter(A, shape=shape, caller="residual_norm_estimate")
     m, n = op.shape
-    if m == 0 or n == 0 or r_int <= 0:
-        return 0.0
-    G = fill_gaussian_splitmix64(n * r_int, sd).reshape((n, r_int), order="F")
+    G = fill_gaussian_splitmix64(n * r_int, _mix_seed(sd, _CERT_SALT)).reshape((n, r_int), order="F")
     if right:
         if Q is not None and Q.size > 0:
             G = G - Q @ (Q.T @ G)
@@ -1187,7 +1252,7 @@ def residual_norm_estimate(
         AG = op.matmat(G)
         if Q is not None and Q.size > 0:
             AG = AG - Q @ (Q.T @ AG)
-    return 10.0 * _SQRT_2_OVER_PI * float(np.linalg.norm(AG, axis=0).max())
+    return 10.0 * _SQRT_2_OVER_PI * float(_norm(AG, axis=0).max())
 
 
 def spectral_norm_estimate(
@@ -1198,6 +1263,8 @@ def spectral_norm_estimate(
     shape: tuple[int, int] | None = None,
 ) -> float:
     it = int(iters)
+    if it < 1:
+        raise ValueError("spectral_norm_estimate: iters must be >= 1")
     sd = int(seed)
     if not (0 <= sd < 2**64):
         raise ValueError("spectral_norm_estimate: seed must be in [0, 2**64)")
@@ -1209,23 +1276,8 @@ def spectral_norm_estimate(
         return float(_native.spectral_norm_estimate_csr(m, n, ip, ix, data, it, sd))
 
     op = A if isinstance(A, _LinearOpAdapter) else _LinearOpAdapter(A, shape=shape, caller="spectral_norm_estimate")
-    m, n = op.shape
-    if m == 0 or n == 0 or it <= 0:
-        return 0.0
-    x = fill_gaussian_splitmix64(n, sd)
-    xn = float(np.linalg.norm(x))
-    if xn == 0.0:
-        return 0.0
-    x /= xn
-    sigma = 0.0
-    for _ in range(it):
-        z = op.rmatvec(op.matvec(x))
-        nz = float(np.linalg.norm(z))
-        if nz == 0.0:
-            return 0.0
-        sigma = math.sqrt(nz)
-        x = z / nz
-    return sigma
+    x = fill_gaussian_splitmix64(op.shape[1], sd)
+    return _power_sigma(op.matvec, op.rmatvec, x / np.linalg.norm(x), it)
 
 
 def residual_spectral_estimate(
@@ -1238,8 +1290,13 @@ def residual_spectral_estimate(
     right: bool = False,
     col_mean: np.ndarray | None = None,
 ) -> float:
-    """Power-iteration estimate of ||(I - QQ^T) A||_2 (tight in practice, no guarantee)."""
+    """Power-iteration estimate of ||(I - QQ^T) A||_2 (tight in practice, no guarantee).
+
+    As in `residual_norm_estimate`, `seed` may equal the seed that produced Q.
+    """
     it = int(iters)
+    if it < 1:
+        raise ValueError("residual_spectral_estimate: iters must be >= 1")
     sd = int(seed)
     if not (0 <= sd < 2**64):
         raise ValueError("residual_spectral_estimate: seed must be in [0, 2**64)")
@@ -1267,35 +1324,22 @@ def residual_spectral_estimate(
         if cm.ndim != 1 or cm.shape[0] != n or not np.isfinite(cm).all():
             raise ValueError("residual_spectral_estimate: col_mean must be finite 1-D of length n")
         op = _make_centered_np_linop(op, cm)
-    if m == 0 or n == 0 or it <= 0:
-        return 0.0
-    x = fill_gaussian_splitmix64(n, sd)
-    if right and Q is not None and Q.size > 0:
-        for _ in range(2):
-            x = x - Q @ (Q.T @ x)
+    has_q = Q is not None and Q.size > 0
+
+    def project_out(v: np.ndarray, passes: int) -> np.ndarray:
+        for _ in range(passes if has_q else 0):
+            v = v - Q @ (Q.T @ v)
+        return v
+
+    x = fill_gaussian_splitmix64(n, _mix_seed(sd, _SPECTRAL_SALT))
+    if right:
+        x = project_out(x, 2)
     xn = float(np.linalg.norm(x))
     if xn == 0.0:
         return 0.0
-    x /= xn
-    sigma = 0.0
-    for _ in range(it):
-        if right:
-            y = op.matvec(x)
-            z = op.rmatvec(y)
-            if Q is not None and Q.size > 0:
-                for _ in range(2):
-                    z = z - Q @ (Q.T @ z)
-        else:
-            y = op.matvec(x)
-            if Q is not None and Q.size > 0:
-                y = y - Q @ (Q.T @ y)
-            z = op.rmatvec(y)
-        nz = float(np.linalg.norm(z))
-        if nz == 0.0:
-            return 0.0
-        sigma = math.sqrt(nz)
-        x = z / nz
-    return sigma
+    if right:
+        return _power_sigma(op.matvec, lambda y: project_out(op.rmatvec(y), 2), x / xn, it)
+    return _power_sigma(lambda v: project_out(op.matvec(v), 1), op.rmatvec, x / xn, it)
 
 
 def _fill_test_matrix_cols(
@@ -1326,6 +1370,11 @@ def _guarded_orth_against(
     k_filled = K_prev.shape[1]
     max_orth = min(cols, n - k_filled)
     Z_work = np.array(Z, dtype=np.float64, order="F", copy=True)
+    s = _pow2_scale(_peak(Z_work))
+    if s != 1.0:  # the basis does not depend on scale, but the norms below do
+        Z_work /= s
+        tol /= s
+    base = _mix_seed(base_salt)  # mixed first: base_salt ^ (counter * constant) can cancel to the user seed
     salt_ctr = 1
 
     def _project_out(B: np.ndarray) -> np.ndarray:
@@ -1338,7 +1387,7 @@ def _guarded_orth_against(
     col_norms = np.linalg.norm(Z_work[:, :max_orth], axis=0)
     for j in range(max_orth):
         if col_norms[j] <= tol:
-            s_j = (base_salt ^ (salt_ctr * 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF
+            s_j = _mix_seed(base, salt_ctr * 0x9E3779B97F4A7C15)
             salt_ctr += 1
             g = fill_gaussian_splitmix64(n, s_j)
             Z_work[:, j] = _project_out(g[:, None])[:, 0]
@@ -1349,7 +1398,7 @@ def _guarded_orth_against(
     need_reqr = False
     for j in range(max_orth):
         if j >= R.shape[0] or abs(float(R[j, j])) <= tol:
-            s_j = (base_salt ^ (salt_ctr * 0xBF58476D1CE4E5B9)) & 0xFFFFFFFFFFFFFFFF
+            s_j = _mix_seed(base, salt_ctr * 0xBF58476D1CE4E5B9)
             salt_ctr += 1
             g = fill_gaussian_splitmix64(n, s_j)
             Q_out[:, j] = _project_out(g[:, None])[:, 0]
@@ -1369,7 +1418,7 @@ def _guarded_orth_against(
         deg = False
         for j in range(max_orth):
             if j >= R_pol.shape[0] or abs(float(R_pol[j, j])) <= 1e-12:
-                s_j = (base_salt ^ (salt_ctr * 0x94D049BB133111EB)) & 0xFFFFFFFFFFFFFFFF
+                s_j = _mix_seed(base, salt_ctr * 0x94D049BB133111EB)
                 salt_ctr += 1
                 g = fill_gaussian_splitmix64(n, s_j)
                 Q_pol[:, j] = _project_out(g[:, None])[:, 0]
@@ -1395,12 +1444,12 @@ def _build_condition_safe_u(
 
     for j in range(k):
         w = W_work[:, j]
-        pre_nrm = float(np.linalg.norm(w))
+        pre_nrm = float(_norm(w))
         if j > 0:
             U_prev = U[:, :j]
             for _ in range(2):
                 w = w - U_prev @ (U_prev.T @ w)
-        nrm = float(np.linalg.norm(w))
+        nrm = float(_norm(w))
         if s0 <= 0.0 or float(S[j]) <= abs_floor or nrm <= abs_floor or nrm <= 1e-13 * pre_nrm:
             for _ in range(4):
                 s_j = (int(seed) ^ 0xD1B54A32D192ED03 ^ (salt_ctr * 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF
@@ -1541,7 +1590,7 @@ def _block_krylov_tsqr(
         K[:, :take0] = Q[:, :take0]
         k_filled = take0
 
-    frob_A_sq = 0.0
+    frob_A_sq = frob_A = 0.0
     for t in range(q):
         step_salt = (sd ^ ((t + 1) * 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF
         if op.can_fused_ata:
@@ -1556,12 +1605,11 @@ def _block_krylov_tsqr(
             # Alternating 2-pass LinearOperator / unsorted COO path: Y = A Q -> QR -> Z = A^T Q_Y
             Y = op.matmat(Q)
             if t == 0:
-                y_sq = float(np.einsum("ij,ij->", Y, Y))
-                frob_A_sq = (n / max(1, l)) * y_sq
-                if frob_A_sq == 0.0:
+                frob_A = math.sqrt(n / max(1, l)) * float(_norm(Y))
+                if frob_A == 0.0:
                     U0 = np.eye(m, k_out, dtype=np.float64) if compute_u else None
                     return U0, np.zeros(k_out, dtype=np.float64), np.eye(n, k_out, dtype=np.float64)
-            tol = 1e-13 * math.sqrt(frob_A_sq)
+            tol = 1e-13 * frob_A
             Q_Y, _ = np.linalg.qr(Y, mode="reduced")
             Z = op.rmatmat(Q_Y)
 
@@ -1572,7 +1620,7 @@ def _block_krylov_tsqr(
                 K_cur = K[:, :k_filled]
                 for _ in range(2):
                     Z = Z - K_cur @ (K_cur.T @ Z)
-                if float(np.linalg.norm(Z, ord="fro")) <= tol:
+                if float(_norm(Z)) <= tol:
                     break
             Q_next = _guarded_orth_against(Z, K[:, :k_filled], tol, step_salt)
             take = min(l, K_cap - k_filled)
@@ -1620,6 +1668,10 @@ def _rsvd_certified_cuda(A, rank, oversample, power_iters, seed, method, compute
     cm = None if col_mean is None else np.asarray(col_mean, dtype=np.float64)
     if cm is not None and (cm.ndim != 1 or cm.shape[0] != n or not np.isfinite(cm).all()):
         raise ValueError("rsvd_certified: col_mean must be finite 1-D of length n")
+    scaled = _rsvd_rescaled(op, cm, rank=rank, oversample=oversample, power_iters=power_iters, seed=seed,
+                            method=method, compute_u=compute_u, device="cuda")
+    if scaled is not None:
+        return scaled
     if op.kind in ("dense", "csr"):
         def fill(_t, r0, rows):
             if op.kind == "dense":
@@ -1631,15 +1683,16 @@ def _rsvd_certified_cuda(A, rank, oversample, power_iters, seed, method, compute
     else:
         def fill(_t, r0, rows):
             out = np.empty((rows, n), dtype=np.float64)
-            pos = 0
-            for item in op._chunks_iterable:
-                bm = int(item.shape[0])
-                lo, hi = max(pos, r0), min(pos + bm, r0 + rows)
+            r1 = r0 + rows
+            for pos, item in op._row_blocks():
+                end = pos + int(item.shape[0])
+                lo, hi = max(pos, r0), min(end, r1)
                 if lo < hi:
+                    if _is_scipy_sparse(item):
+                        item = item.tocsr()
                     blk = item[lo - pos:hi - pos]
                     out[lo - r0:hi - r0] = blk.toarray() if _is_scipy_sparse(blk) else np.asarray(blk, dtype=np.float64)
-                pos += bm
-                if pos >= r0 + rows:
+                if end >= r1 and r1 < m:  # the last tile reads to the end, which checks the row total
                     break
             if cm is not None:
                 out -= cm[None, :]
@@ -1662,8 +1715,17 @@ def _rsvd_certified_cuda(A, rank, oversample, power_iters, seed, method, compute
     U = None if U is None else np.asarray(U)
     S, V = np.asarray(S), np.asarray(V)
     cert_op = _make_centered_np_linop(op, cm) if cm is not None else op
-    cert = residual_norm_estimate(cert_op, U) if compute_u else residual_norm_estimate(cert_op, V, right=True)
+    cert = residual_norm_estimate(cert_op, U if compute_u else V, seed=seed, right=not compute_u)
     return CertifiedSVDResult(U, S, V, float(cert))
+
+
+def _rsvd_rescaled(op: _LinearOpAdapter, cm: np.ndarray | None, **kwargs) -> CertifiedSVDResult | None:
+    """Solve for A / s when squares of A's entries would overflow or vanish. None if they are safe."""
+    s = _pow2_scale(max(op.peak, 0.0 if cm is None else _peak(cm)))
+    if s == 1.0:
+        return None
+    U, S, V, cert = rsvd_certified(op.divided_by(s), col_mean=None if cm is None else cm / s, **kwargs)
+    return CertifiedSVDResult(U, S * s, V, cert * s)
 
 
 def _make_centered_np_linop(op: _LinearOpAdapter, cm: np.ndarray) -> _LinearOpAdapter:
@@ -1877,6 +1939,12 @@ def rsvd_certified(
     if cm_vec is not None:
         if cm_vec.shape[0] != n:
             raise ValueError(f"rsvd_certified: col_mean length {cm_vec.shape[0]} != n ({n})")
+    scaled = _rsvd_rescaled(op, cm_vec, rank=rank, oversample=oversample, power_iters=power_iters,
+                            c_factor=c_factor, seed=seed, method=method, test_matrix=test_matrix,
+                            init_sketch=init_sketch, compute_u=compute_u)
+    if scaled is not None:
+        return scaled
+    if cm_vec is not None:
         op = _make_centered_np_linop(op, cm_vec)
     seed_V = None
     if init_sketch is not None:
@@ -1898,11 +1966,7 @@ def rsvd_certified(
         compute_u=compute_u,
         seed_V=seed_V,
     )
-    cert = (
-        residual_norm_estimate(op, U)
-        if compute_u
-        else residual_norm_estimate(op, V, right=True)
-    )
+    cert = residual_norm_estimate(op, U if compute_u else V, seed=seed, right=not compute_u)
     return CertifiedSVDResult(U, S, V, float(cert))
 
 
@@ -1923,7 +1987,8 @@ def adaptive_rsvd(
 ) -> AdaptiveSVDResult:
     """Double the rank until the residual is <= rel_tol * ||A||_2.
 
-    Returns AdaptiveSVDResult(U, S, V, bound, est, norm).
+    Returns AdaptiveSVDResult(U, S, V, bound, est, norm). If `max_rank` is reached first, the result
+    is still returned, with a RuntimeWarning: compare `est` (or `bound`) with ``rel_tol * norm``.
     """
     _check_device(device)
     rel_tol = float(rel_tol)
@@ -1936,6 +2001,12 @@ def adaptive_rsvd(
     op = A if isinstance(A, _LinearOpAdapter) else _LinearOpAdapter(A, shape=shape, caller="adaptive_rsvd")
     is_in_memory = op.kind in ("dense", "csr")
     A_pass = A if is_in_memory else op
+    s = _pow2_scale(op.peak)
+    if s != 1.0:
+        U, S, V, bound, est, norm = adaptive_rsvd(
+            op.divided_by(s), rel_tol, max_rank, oversample, power_iters, seed, rigorous,
+            method=method, test_matrix=test_matrix, compute_u=compute_u, device=device)
+        return AdaptiveSVDResult(U, S * s, V, bound * s, est * s, norm * s)
 
     norm = spectral_norm_estimate(op)
     target = rel_tol * norm
@@ -1958,12 +2029,13 @@ def adaptive_rsvd(
         if rigorous:
             est = bound
         else:
-            est = (
-                residual_spectral_estimate(op, U)
-                if compute_u
-                else residual_spectral_estimate(op, V, right=True)
-            )
-        if (bound if rigorous else est) <= target or k >= kmax:
+            est = residual_spectral_estimate(op, U if compute_u else V, seed=seed, right=not compute_u)
+        met = est <= target
+        if met or k >= kmax:
+            if not met and k < min(op.shape):  # at full rank the factorization is exact up to rounding
+                warnings.warn(
+                    f"adaptive_rsvd: max_rank={max_rank} reached with a residual {'bound' if rigorous else 'estimate'}"
+                    f" of {est:.3g}, above the target {target:.3g}", RuntimeWarning, stacklevel=2)
             return AdaptiveSVDResult(U, S, V, float(bound), float(est), float(norm))
         k *= 2
 
@@ -2123,9 +2195,16 @@ def _csr_arrays(A, m: int, n: int, caller: str = "update_csr"):
     return ip, ix[:nnz], data_out
 
 
+def _sum_is_finite(a: np.ndarray, b: np.ndarray, block: int = 4096) -> bool:
+    """Whether every a + b is finite, a block of columns at a time (the state may be a memmap)."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        return all(np.isfinite(a[:, j:j + block] + b[:, j:j + block]).all() for j in range(0, a.shape[1], block))
+
+
 class _StreamingBase:
     """Common construction, memmap persistence and lifecycle."""
 
+    _hybrid_rng = "splitmix64"  # what draws the hybrid test matrices; the NumPy backend differs
     p: _Params
     _attached: tuple = ()
     _last_diagnostics: SketchDiagnostics | None = None
@@ -2141,6 +2220,31 @@ class _StreamingBase:
     @property
     def last_diagnostics(self) -> SketchDiagnostics | None:
         return self._last_diagnostics
+
+    @property
+    def rng(self) -> str:
+        """Generator behind the test matrices: 'pcg64' for NumPy hybrid sketches, else 'splitmix64'.
+
+        yt and w only mean something together with the test matrices that made them, so state can
+        only move between sketches whose `rng` is equal.
+        """
+        return self._rng_for(self.p)
+
+    @classmethod
+    def _rng_for(cls, p: _Params) -> str:
+        return cls._hybrid_rng if p.sketch_family == "hybrid" else "splitmix64"
+
+    @classmethod
+    def _check_rng(cls, p: _Params, rng: str | None, caller: str) -> None:
+        if rng not in (None, "pcg64", "splitmix64"):
+            raise ValueError(f"{caller}: rng must be 'pcg64' or 'splitmix64', got {rng!r}")
+        own = cls._rng_for(p)
+        if rng is not None and rng != own and p.sketch_family == "hybrid":
+            raise ValueError(
+                f"{caller}: this state was built with rng={rng!r}, but this backend draws its hybrid test "
+                f"matrices with rng={own!r}, so it would decode to garbage. Use it with "
+                f"HSK_BACKEND={'numpy' if rng == 'pcg64' else 'native'}; sketch_family='sparsestack' "
+                "is portable between the two.")
 
     @classmethod
     def create_memmap(
@@ -2173,12 +2277,17 @@ class _StreamingBase:
         w = np.memmap(w_p, dtype=np.float64, mode="w+", shape=(p.s, p.n), order="F")
         with open(meta_p, "w") as f:
             json.dump({"format": _MMAP_FORMAT, "layout": "column-major",
-                       "yt_shape": [p.l, p.m], "w_shape": [p.s, p.n], "params": p.as_dict()}, f)
+                       "yt_shape": [p.l, p.m], "w_shape": [p.s, p.n], "params": p.as_dict(),
+                       "rng": cls._rng_for(p)}, f)
         return cls(**p.as_dict(), yt=yt, w=w)
 
     @classmethod
-    def open_memmap(cls, path, mode="r+"):
-        """Re-attach to files made by create_memmap. mode 'r+' persists updates; 'c' is copy-on-write."""
+    def open_memmap(cls, path, mode="r+", *, rng: Literal["pcg64", "splitmix64"] | None = None):
+        """Re-attach to files made by create_memmap. mode 'r+' persists updates; 'c' is copy-on-write.
+
+        A hybrid sketch only opens under the backend that made it. Files from before v0.3.1 do not
+        say which one that was, so pass rng='pcg64' (NumPy) or rng='splitmix64' (native) for them.
+        """
         if mode not in ("r+", "c"):
             raise ValueError("mode must be 'r+' (persist) or 'c' (copy-on-write)")
         yt_p, w_p, meta_p = _mmap_paths(path)
@@ -2189,6 +2298,14 @@ class _StreamingBase:
         p = _Params(**meta["params"])
         if meta["yt_shape"] != [p.l, p.m] or meta["w_shape"] != [p.s, p.n]:
             raise ValueError("memmap metadata is inconsistent with its parameters")
+        cls._check_rng(p, rng, "open_memmap")
+        if p.sketch_family == "hybrid":  # SparseStack hashes the same way on every backend
+            tag = meta.get("rng")
+            if tag is None and rng is None:
+                raise ValueError(
+                    f"open_memmap: {meta_p} predates v0.3.1 and does not record its rng. Pass rng='pcg64' if "
+                    "the NumPy backend created it, or rng='splitmix64' if the native backend did")
+            cls._check_rng(p, tag, "open_memmap")
         if os.path.getsize(yt_p) != 8 * p.l * p.m or os.path.getsize(w_p) != 8 * p.s * p.n:
             raise ValueError("memmap file size does not match the recorded shape")
         yt = np.memmap(yt_p, dtype=np.float64, mode=mode, shape=(p.l, p.m), order="F")
@@ -2315,7 +2432,9 @@ class _NativeStreaming(_StreamingBase):
     def w(self):
         return self.s_.w
 
-    def set_state(self, yt, w):
+    def set_state(self, yt, w, *, rng: str | None = None):
+        """Replace yt and w. Pass the source sketch's `rng` to have it checked: arrays cannot carry it."""
+        self._check_rng(self.p, rng, "set_state")
         self.s_.set_state(np.asarray(yt, dtype=np.float64), np.asarray(w, dtype=np.float64))
         self._last_diagnostics = None
 
@@ -2366,6 +2485,8 @@ class _NativeStreaming(_StreamingBase):
 
 
 class _NumpyStreaming(_StreamingBase):
+    _hybrid_rng = "pcg64"
+
     def __init__(
         self,
         m,
@@ -2510,10 +2631,12 @@ class _NumpyStreaming(_StreamingBase):
         self.update_dense_block(arr, 0, 0, s)
 
     def merge(self, other):
-        if other.p.as_dict() != self.p.as_dict():
+        if other.p.as_dict() != self.p.as_dict() or other.rng != self.rng:
             raise ValueError("incompatible sketches")
-        self.Yt += other.Yt
-        self.W += other.W
+        if not (_sum_is_finite(self.Yt, other.yt) and _sum_is_finite(self.W, other.w)):
+            raise ValueError("merge: the merged sketch would not be finite")
+        self.Yt += other.yt
+        self.W += other.w
         self._last_diagnostics = None
 
     def clear(self):
@@ -2533,6 +2656,8 @@ class _NumpyStreaming(_StreamingBase):
         else:
             eff_rcond = float(np.finfo(np.float64).eps * max(self.p.s, self.p.l))
 
+        if not (np.isfinite(self.Yt).all() and np.isfinite(self.W).all()):
+            raise ValueError("finalize: sketch state is not finite")
         k = min(k, self.p.rank, self.p.l)
         Q, _ = np.linalg.qr(self.Yt.T, mode="reduced")
         PQ = self.psi.apply(Q.T).T  # s x l (= Psi Q)
@@ -2549,7 +2674,7 @@ class _NumpyStreaming(_StreamingBase):
             X = np.zeros((self.p.l, self.p.n), dtype=np.float64)
         else:
             X = (Vt_pq[:eff_rank].T / s_pq[:eff_rank]) @ (U_pq[:, :eff_rank].T @ self.W)
-        res_frob = float(np.linalg.norm(PQ @ X - self.W, ord="fro"))
+        res_frob = float(_norm(PQ @ X - self.W))
         U, S, V = _svd_from_Bt(Q, X.T, k)
         diag = SketchDiagnostics(res_frob, cond_pq, eff_rcond, eff_rank)
         self._last_diagnostics = diag
@@ -2567,7 +2692,9 @@ class _NumpyStreaming(_StreamingBase):
         v.flags.writeable = False
         return v
 
-    def set_state(self, yt, w):
+    def set_state(self, yt, w, *, rng: str | None = None):
+        """Replace yt and w. Pass the source sketch's `rng` to have it checked: arrays cannot carry it."""
+        self._check_rng(self.p, rng, "set_state")
         yt, w = np.asarray(yt, dtype=np.float64), np.asarray(w, dtype=np.float64)
         if yt.shape != self.Yt.shape or w.shape != self.W.shape:
             raise ValueError("set_state: wrong shapes")
@@ -2725,7 +2852,9 @@ class _CudaStreaming(_StreamingBase):
         self.s_.clear()
         self._last_diagnostics = None
 
-    def set_state(self, yt, w):
+    def set_state(self, yt, w, *, rng: str | None = None):
+        """Replace yt and w. Pass the source sketch's `rng` to have it checked: arrays cannot carry it."""
+        self._check_rng(self.p, rng, "set_state")
         yt = np.asfortranarray(yt, dtype=np.float64)
         w = np.asfortranarray(w, dtype=np.float64)
         if yt.shape != (self.p.l, self.p.m) or w.shape != (self.p.s, self.p.n):
@@ -2866,6 +2995,7 @@ def recommend_topk(
     """Chunked top-k item recommendation from low-rank SVD factors (U, S, V).
 
     Returns `(top_items, top_scores)` of shape `(len(user_ids), min(k, n))`, sorted descending by score.
+    When `exclude_csr` leaves a user fewer items than that, the remaining slots hold item -1 and score -inf.
     """
     U_arr = np.asarray(U, dtype=np.float64)
     S_arr = np.asarray(S, dtype=np.float64)
@@ -2955,6 +3085,8 @@ def recommend_topk(
 
         top_items[b0:b1] = sorted_idx
         top_scores[b0:b1] = sorted_scores
+        if excl_mat is not None:  # fewer than k items left: say so instead of returning excluded ones
+            top_items[b0:b1][np.isneginf(sorted_scores)] = -1
 
     return top_items, top_scores
 
@@ -2965,10 +3097,18 @@ def recommend_topk(
 def _residual_fraction(U: np.ndarray, rows, cols, vals, m: int) -> float:
     """sqrt(||(I - U U^T) B||_F^2 / ||B||_F^2) for the sparse batch B. 0 = inside the subspace, 1 = orthogonal."""
     uc, inv = np.unique(cols, return_inverse=True)
-    B = sp.coo_matrix((vals, (rows, inv.ravel())), shape=(m, uc.size)).tocsr()  # duplicates sum
-    total = float(B.multiply(B).sum())
-    if total <= 0.0:
+    vals = np.asarray(vals, dtype=np.float64)
+    peak = float(np.abs(vals).max(initial=0.0))
+    if peak == 0.0:
         return 0.0
+    # The fraction does not depend on scale, so divide it out before squaring. Dividing again after
+    # duplicates are summed covers batches whose largest entries cancel.
+    B = sp.coo_matrix((vals / peak, (rows, inv.ravel())), shape=(m, uc.size)).tocsr()  # duplicates sum
+    peak = float(np.abs(B.data).max(initial=0.0))
+    if peak == 0.0:
+        return 0.0
+    B.data /= peak
+    total = float(B.multiply(B).sum())
     P = np.asarray(B.T @ U)                          # (#distinct cols) x k
     proj = float(np.einsum("ij,ij->", P, P))
     return math.sqrt(max(total - proj, 0.0) / total)
@@ -3004,6 +3144,10 @@ class RollingFactorStream:
             sketch = StreamingSketch(m, n, rank, oversample, core_factor, c_factor, seed, device=device)
         elif (sketch.p.m, sketch.p.n, sketch.p.rank) != (int(m), int(n), int(rank)):
             raise ValueError("sketch parameters do not match (m, n, rank)")
+        elif np.any(sketch.yt) or np.any(sketch.w):
+            raise ValueError(
+                "sketch must be empty: rebuild() recreates it from the window alone, so data it already "
+                "holds would be lost")
         self.sketch = sketch
         self.m, self.n, self.rank = sketch.p.m, sketch.p.n, sketch.p.rank
         self.window = int(window)
@@ -3048,7 +3192,10 @@ class RollingFactorStream:
         basis = self._ensure_basis(force)
         if basis is None or basis[1] <= 0.0:
             return float("nan")
-        return _residual_fraction(basis[0], r, c, v, self.m)
+        score = _residual_fraction(basis[0], r, c, v, self.m)
+        if not math.isfinite(score):  # NaN is reserved for "no baseline", so do not return it for a failure
+            raise FloatingPointError("RollingFactorStream: the anomaly score is not finite")
+        return score
 
     # ---- streaming ---------------------------------------------------------
     def push(self, rows, cols, vals) -> float:

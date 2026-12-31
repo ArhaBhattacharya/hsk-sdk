@@ -30,6 +30,11 @@ Drop-in `TruncatedSVD` estimator.
 
 * `mode="certified"`: Batch Block Krylov SVD (`rsvd_certified`).
 * `mode="streaming"`: Backed by `StreamingSketch`, supporting `.partial_fit(X, row_ids=None)`, `.unlearn(X, row_ids=None)`, and `.merge(other)`.
+* **Row IDs** (also for `HSKPCA`):
+  * Default IDs continue after the highest ID used so far. `unlearn` never frees them for reuse, so new rows cannot land on live ones. To reuse a freed ID, pass it in `row_ids`.
+  * `unlearn` raises `ValueError` for rows the estimator does not hold. `row_ids` may be omitted only while the estimator holds a single batch that was itself added without `row_ids`.
+  * `merge` raises `ValueError` if both estimators hold the same row ID, so give each worker its own `row_ids`. `HSKTruncatedSVD` warns instead when it does not know the IDs: for an estimator built from a sketch, one pickled by v0.3.0, or one that folded about a million scattered IDs.
+  * An `HSKTruncatedSVD` pickled by v0.3.0 needs explicit `row_ids` from then on. If it uses `row_buckets`, it also refuses `unlearn`, because v0.3.0 could store dense rows in the wrong buckets. Refit it instead.
 * **`row_buckets`**: Optional CountSketch row-folding dimension ($\ge \max(4096, 8 k^2)$ where $k$ = `n_components`) for unbounded multi-batch streaming without knowing total rows in advance. `None` leaves row folding disabled.
 * Estimator parameter validation is lazy to preserve `sklearn.base.clone()` behavior. Validation and stream initialization occur in `fit()` or `partial_fit()`.
 * **Fitted attributes:**
@@ -98,7 +103,7 @@ HSKDriftDetector(
 
 Streaming spectral subspace drift detector wrapping `RollingFactorStream`.
 
-Parameter checking and `RollingFactorStream` creation occur on the first `partial_fit()`. Calling scoring methods before fitting raises scikit-learn `NotFittedError`. `score_z()` and `predict()` return one-dimensional NumPy arrays, including shape `(1,)` for one batch. Use `.item()` when a scalar is needed. Empty and zero-valued sparse windows are handled safely. The detector has no `observe()` method.
+Parameter checking and `RollingFactorStream` creation occur on the first `partial_fit()`. Calling scoring methods before fitting raises scikit-learn `NotFittedError`. `score_z()` and `predict()` return one-dimensional NumPy arrays, including shape `(1,)` for one batch. Use `.item()` when a scalar is needed. Empty and zero-valued sparse windows are handled safely. A score that overflows raises `FloatingPointError` rather than reading as normal. The detector has no `observe()` method.
 
 * **`partial_fit(X, y=None)`**: Accepts `(rows, cols, vals)` tuple, SciPy sparse, or 2-D dense array of shape `(m, n)`.
 * **`score_samples(X=None)` / `score_z(X=None)` / `predict(X=None)`**: Always return 1-D NumPy arrays (shape `(1,)` when `X=None` or single batch; use `.item()` for scalar extraction).
@@ -113,8 +118,11 @@ Parameter checking and `RollingFactorStream` creation occur on the first `partia
 * **`init_pissa_adapter(linear_layer, rank, *, oversample=8, power_iters=2, seed=42) -> tuple[nn.Module, dict]`**: Principal Singular Values and Singular Vectors Adaptation ($W_{\text{frozen}} = W - B_0 A_0$).
 * **`HSKSparseIterableDataset(csr_stream, V_proj, mean=None, dtype=torch.float32, *, batch_size=None)`**: Multi-worker-safe `IterableDataset` projecting SciPy CSR chunks via $V_{\text{proj}}$ without densifying.
 * **`build_warmstart_projection(V, mean=None, freeze=False) -> nn.Linear`**: Constructs a linear layer computing $(x - \mu) V$.
-* **`rbf_kernel_matmul(X_A, Omega, X_B=None, *, gamma=0.05, k_tile=1024)`**: Differentiable CPU/CUDA RBF kernel product with PyTorch autograd.
-* **`TorchSparseStackActivationSketch(in_features, sketch_size=1024, zeta=4, seed=42, device="cuda", dtype=torch.float64)`**: Supports `.update(..., check_finite=True)`, `.unlearn()`, `.merge()`, `.clear()`, and `.gram()`. Its `_version` advances on mutation, `.get_whitener()` provides a cached thin whitener, and the default FP64 accumulator supports safer cancellation.
+* **`rbf_kernel_matmul(X_A, Omega, X_B=None, *, gamma=0.05, k_tile=1024)`**: Differentiable CPU/CUDA RBF kernel product with PyTorch autograd. CUDA tensors use `hsk_cuda`, which supports first-order gradients only: a double backward raises `RuntimeError`, and kernel errors, including out-of-memory, reach the caller. CPU tensors, and CUDA tensors when `hsk_cuda` is not installed, use plain PyTorch in tiles of at most `k_tile` by `k_tile` (`k_tile` must be at least 1).
+* **`TorchSparseStackActivationSketch(in_features, sketch_size=1024, zeta=4, seed=42, device="cuda", dtype=torch.float64)`**: Supports `.update(x, scale=1.0, token_offset=None, check_finite=True)`, `.unlearn(x, token_offset=...)`, `.merge()`, `.clear()`, `.gram()`, `.state_dict()`, and `.load_state_dict()`. Its `_version` advances on mutation, `.get_whitener()` provides a cached thin whitener, and the default FP64 accumulator supports safer cancellation.
+  * **Token IDs:** row `i` of a batch gets the global ID `token_offset + i`, and its hashes depend only on that ID and the seed. The sketch therefore does not depend on batch size or device. By default the offset continues after the highest ID used so far.
+  * `unlearn` (and `update` with a negative `scale`) needs the `token_offset` the tokens were added with. Adding an ID twice, removing one that is not held, and merging sketches that share an ID raise `ValueError`, so give each worker its own range.
+  * State carries `HASH_VERSION = 2`. Sketches saved by v0.3.0 used different hashes and are rejected; rebuild them from the activations.
 * **`eora_quant_repair(W_fp, W_quant, act_sketch, rank=64, damping_ratio=0.1, *, svd_method="rsvd", oversample=16, power_iters=3, compute_dtype="auto", seed=42)`**: Returns `(B, A)`. Exact SVD is selected only when requested or when the target rank reaches the implementation's `0.30 * min(m, n)` crossover. `compute_dtype` selects automatic, FP32, or FP64 work precision.
 * `HSKSparseIterableDataset(..., batch_size=None)` yields a full projected chunk tensor. When `batch_size` is set, row indices are sharded across workers. Projection uses FP32.
 

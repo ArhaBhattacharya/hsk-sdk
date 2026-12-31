@@ -9,15 +9,13 @@ import textwrap
 import numpy as np
 import pytest
 import hsk
+from hsk import engine
 from hsk.nystrom import PcgStatus
 
 try:
-    import hsk.hsk_cuda as cuda
-except Exception:
-    try:
-        import hsk_cuda as cuda
-    except Exception:
-        cuda = None
+    cuda = engine._get_cuda_module()  # a plain import skips the CUDA 12 preload that CUDA 13 hosts need
+except RuntimeError:
+    cuda = None
 
 pytestmark = pytest.mark.skipif(cuda is None, reason="optional hsk_cuda extension is unavailable")
 
@@ -67,9 +65,10 @@ def test_cpu_and_cuda_nanobind_modules_can_coexist():
 
         with warnings.catch_warnings():
             warnings.filterwarnings("error", message=".*GpuStreamingSketch.*", category=RuntimeWarning)
-            import hsk.hsk_cuda as cuda
-            import hsk.hsk_native as native
             import hsk
+            from hsk import engine
+            cuda = engine._get_cuda_module()  # preloads the pip CUDA 12 libraries first
+            import hsk.hsk_native as native
             import numpy as np
 
             gpu = cuda.GpuStreamingSketch(8, 6, 3, 2)

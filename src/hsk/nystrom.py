@@ -9,7 +9,7 @@ Never materializes the n x n kernel matrix: K(X_A, X_B) is evaluated in k_tile x
   with build instructions when the CUDA extension is not installed.
 
 Nystrom (Frangella-Tropp-Udell 2023): Omega = orth(G) with G from the stateless SplitMix64
-Box-Muller generator (bit-identical to C++/CUDA), Y = K Omega, nu = max(1e-14, shift_eps*||Y||_F),
+Box-Muller generator (same as C++/CUDA), Y = K Omega, nu = shift_eps*||Y||_F,
 Y_nu = Y + nu Omega, B = Omega^T Y_nu = R^T R (adaptive jitter applied to B *and* Y_nu),
 C = Y_nu R^-1 = U S V^T, K ~= U diag(max(0, S^2 - nu)) U^T.
 
@@ -40,8 +40,8 @@ __all__ = [
 
 
 class PcgStatus(IntEnum):
-    CONVERGED = 0
-    MAX_ITERS = 1
+    CONVERGED = 0   # the true residual ||b - (K + lam I) alpha|| / ||b|| is <= tol
+    MAX_ITERS = 1   # it is not: max_iters ran out, or restarts stopped helping (rounding limit)
     ZERO_RHS = 2
     BREAKDOWN = 3
 
@@ -49,13 +49,13 @@ class PcgStatus(IntEnum):
 class NystromFactors(NamedTuple):
     U: np.ndarray          # n x k, orthonormal columns
     Lambda: np.ndarray     # k, descending, >= 0
-    shift_used: float      # nu_base + applied Cholesky jitter
+    shift_used: float      # nu_base + applied Cholesky jitter (0 for a zero kernel)
 
 
 class PcgResult(NamedTuple):
     alpha: np.ndarray
     iters: int
-    rel_residual: float
+    rel_residual: float               # true residual of `alpha`, not CG's running estimate
     status: PcgStatus = PcgStatus.CONVERGED
 
 
@@ -64,7 +64,7 @@ class BatchedPcgResult(NamedTuple):
     iters: int
     rel_residual: float               # max over columns
     col_iters: np.ndarray             # per-column iterations
-    col_rel_residual: np.ndarray      # per-column ||r_j|| / ||b_j||
+    col_rel_residual: np.ndarray      # per-column true ||b_j - (K + lam I) alpha_j|| / ||b_j||
     status: PcgStatus = PcgStatus.CONVERGED
     col_status: tuple[PcgStatus, ...] = ()
 
@@ -228,10 +228,12 @@ def _np_nystrom_fit(X, kernel, gamma, rank, oversample, power_iters, shift_eps, 
     if not np.isfinite(Y).all():
         raise ValueError("implicit_nystrom_fit: sketch overflowed / non-finite")
     with np.errstate(over="ignore", invalid="ignore"):
-        shift = shift_eps * float(_safe_col_norms(Y.reshape(-1, 1))[0])
-    if not math.isfinite(shift):
+        y_norm = float(_safe_col_norms(Y.reshape(-1, 1))[0])
+        nu_base = shift_eps * y_norm
+    if not (math.isfinite(y_norm) and math.isfinite(nu_base)):
         raise ValueError("implicit_nystrom_fit: shift overflowed / non-finite")
-    nu_base = max(1e-14, shift)
+    if y_norm == 0.0:  # zero kernel: nothing to factor, and no scale to shift by
+        return NystromFactors(np.ascontiguousarray(Om[:, :k]), np.zeros(k), 0.0)
     Y += nu_base * Om
     B = Om.T @ Y
     B = 0.5 * (B + B.T)
@@ -241,7 +243,7 @@ def _np_nystrom_fit(X, kernel, gamma, rank, oversample, power_iters, shift_eps, 
     for attempt in range(4):
         Bj = B
         if attempt > 0:
-            jitter = max(1e-12, nu_base) if attempt == 1 else jitter * 100.0
+            jitter = max(1e-12 * y_norm, nu_base) if attempt == 1 else jitter * 100.0
             Bj = B + jitter * np.eye(l)
         try:
             L = np.linalg.cholesky(Bj)
@@ -263,6 +265,12 @@ def _np_nystrom_fit(X, kernel, gamma, rank, oversample, power_iters, shift_eps, 
     U = Qz @ Ur[:, :k]
     Lam = np.maximum(0.0, S[:k] * S[:k] - nu_total)
     return NystromFactors(np.ascontiguousarray(U), Lam, float(nu_total))
+
+
+# CG updates its residual by recursion, and rounding makes that drift below the true residual.
+# A column that passes on the recursion but fails the check restarts from its true residual;
+# past the first restart or two only the rounding limit is left, so this stays small.
+_PCG_MAX_RESTARTS = 3
 
 
 def _np_pcg_batched(X, kernel, gamma, lam, B, U, Lam, tol, max_iters, k_tile):
@@ -287,91 +295,98 @@ def _np_pcg_batched(X, kernel, gamma, lam, B, U, Lam, tol, max_iters, k_tile):
         T = U.T @ Rm
         return (Rm - U @ T) + U @ (pc_weight[:, None] * T)
 
-    Alpha = np.zeros((n, num_rhs), dtype=np.float64)
+    def apply(M):
+        return _np_kernel_matmul(kernel, X, X, gamma, M, k_tile, True, prepared) + lam * M
+
     b_norm = _safe_col_norms(B)
-    # Normalize columns so r^T z cannot underflow/overflow at extreme scales; rescale at the end.
-    R = B / np.where(b_norm > 0.0, b_norm, 1.0)
-    active = b_norm > 0.0
+    nonzero = b_norm > 0.0
+    unit = np.where(nonzero, b_norm, 1.0)
+    # Normalize columns so r^T z cannot underflow/overflow at extreme scales.
+    R = B / unit
+    A = np.zeros((n, num_rhs), dtype=np.float64)      # running answer for the normalized columns
+    Alpha = np.zeros((n, num_rhs), dtype=np.float64)  # best checked answer, in the caller's units
     col_iters = np.zeros(num_rhs, dtype=np.int64)
-    col_rel = np.where(active, 1.0, 0.0)
-    col_status = [PcgStatus.MAX_ITERS if active[j] else PcgStatus.ZERO_RHS for j in range(num_rhs)]
-    if not active.any():
-        return BatchedPcgResult(Alpha, 0, 0.0, col_iters, col_rel, PcgStatus.ZERO_RHS, tuple(col_status))
-
-    Z = precond(R)
-    rz_old = np.einsum("ij,ij->j", R, Z)
-    unsafe = use_pc and pc_weight.min() < 32 * np.finfo(float).eps
-    if unsafe or np.any(active & ((rz_old <= 0.0) | ~np.isfinite(rz_old))):
-        use_pc = False
-        Z = R.copy()
-        rz_old = np.einsum("ij,ij->j", R, R)
-    P = Z.copy()
-    rz_init = np.abs(rz_old)
-    iters, rel = 0, 1.0
-    for it in range(1, max_iters + 1):
-        bad_rz = active & (~np.isfinite(rz_old) | ~(rz_old > 0.0) | (rz_old <= 1e-30 * rz_init))
-        if bad_rz.any():
-            for j in np.flatnonzero(bad_rz):
-                col_status[int(j)] = PcgStatus.BREAKDOWN
-            active &= ~bad_rz
-        if not active.any():
-            break
-        Ap = _np_kernel_matmul(kernel, X, X, gamma, P, k_tile, True, prepared) + lam * P
-        pAp = np.einsum("ij,ij->j", P, Ap)
-        bad_pap = active & (~(pAp > 0.0) | ~np.isfinite(pAp))
-        if bad_pap.any():
-            for j in np.flatnonzero(bad_pap):
-                col_status[int(j)] = PcgStatus.BREAKDOWN
-            active &= ~bad_pap
-        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            step = np.where(active, rz_old / np.where(active, pAp, 1.0), 0.0)
-        bad_step = active & ~np.isfinite(step)
-        if bad_step.any():
-            for j in np.flatnonzero(bad_step):
-                col_status[int(j)] = PcgStatus.BREAKDOWN
-            active &= ~bad_step
-            step = np.where(active, step, 0.0)
-        if not active.any():
-            break
-        Alpha += P * step
-        R -= Ap * step
-        iters = it
-        cur = np.linalg.norm(R, axis=0)
-        for j in range(num_rhs):
-            if active[j]:
-                col_rel[j] = float(cur[j])
-                col_iters[j] = it
-                if not math.isfinite(float(cur[j])):
-                    active[j] = False
-                    col_status[j] = PcgStatus.BREAKDOWN
-                elif float(cur[j]) <= tol:
-                    active[j] = False
-                    col_status[j] = PcgStatus.CONVERGED
-        rel = float(col_rel.max())
-        if not active.any():
-            break
+    col_rel = np.where(nonzero, 1.0, 0.0)             # exact while alpha is 0
+    broke = np.zeros(num_rhs, dtype=bool)
+    active = nonzero.copy()
+    iters = 0
+    for cycle in range(1 + _PCG_MAX_RESTARTS):
         Z = precond(R)
-        rz_new = np.einsum("ij,ij->j", R, Z)
-        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            beta = np.where(active, rz_new / np.where(active, rz_old, 1.0), 0.0)
-        P = np.where(active[None, :], Z + P * beta, P)
-        rz_old = np.where(active, rz_new, rz_old)
+        rz_old = np.einsum("ij,ij->j", R, Z)
+        if cycle == 0:
+            unsafe = use_pc and pc_weight.min() < 32 * np.finfo(float).eps
+            if unsafe or np.any(active & ((rz_old <= 0.0) | ~np.isfinite(rz_old))):
+                use_pc = False
+                Z = R.copy()
+                rz_old = np.einsum("ij,ij->j", R, R)
+        P = Z.copy()
+        rz_init = np.abs(rz_old)
+        passed = np.zeros(num_rhs, dtype=bool)        # met tol on the recursion
+        first_iter = iters
+        while iters < max_iters:
+            active &= np.isfinite(rz_old) & (rz_old > 0.0) & (rz_old > 1e-30 * rz_init)
+            if not active.any():
+                break
+            Ap = apply(P)
+            pAp = np.einsum("ij,ij->j", P, Ap)
+            active &= np.isfinite(pAp) & (pAp > 0.0)
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                step = np.where(active, rz_old / np.where(active, pAp, 1.0), 0.0)
+            active &= np.isfinite(step)
+            if not active.any():
+                break
+            step = np.where(active, step, 0.0)
+            A += P * step
+            R -= Ap * step
+            iters += 1
+            col_iters[active] += 1
+            cur = np.linalg.norm(R, axis=0)
+            passed |= active & (cur <= tol)
+            active &= np.isfinite(cur) & (cur > tol)
+            if not active.any():
+                break
+            Z = precond(R)
+            rz_new = np.einsum("ij,ij->j", R, Z)
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                beta = np.where(active, rz_new / np.where(active, rz_old, 1.0), 0.0)
+            P = np.where(active[None, :], Z + P * beta, P)
+            rz_old = np.where(active, rz_new, rz_old)
 
-    for j in range(num_rhs):
-        if active[j] and float(col_rel[j]) <= tol:
-            col_status[j] = PcgStatus.CONVERGED
-    if any(st == PcgStatus.BREAKDOWN for st in col_status):
-        agg_status = PcgStatus.BREAKDOWN
-    elif any(st == PcgStatus.MAX_ITERS for st in col_status):
-        agg_status = PcgStatus.MAX_ITERS
-    elif all(st == PcgStatus.ZERO_RHS for st in col_status):
-        agg_status = PcgStatus.ZERO_RHS
-    else:
-        agg_status = PcgStatus.CONVERGED
+        if cycle == 0:
+            broke = nonzero & ~active & ~passed
+        if iters == first_iter:                       # nothing moved: the last verdict stands
+            break
+        # Judge the vector the caller will receive, not the recursion.
+        with np.errstate(over="ignore", invalid="ignore"):
+            V = A * unit
+            lost = ~np.isfinite(V).all(axis=0)
+            V[:, lost] = 0.0                          # never hand back inf/nan; 0 has residual 1
+            T = B - apply(V)
+            rel = _safe_col_norms(T) / unit
+        unknown = ~np.isfinite(rel)
+        broke |= nonzero & (lost | unknown)
+        rel[unknown] = np.inf
+        # CG lowers the energy norm, so its first answer is kept even if the residual grew.
+        better = nonzero if cycle == 0 else rel < col_rel
+        active = passed & ~broke & (rel > tol) & ((cycle == 0) | (rel <= 0.5 * col_rel))
+        Alpha[:, better] = V[:, better]
+        col_rel = np.where(better, rel, col_rel)
+        if iters >= max_iters or not active.any():
+            break
+        R = np.where(active[None, :], T / unit, 0.0)
 
-    Alpha *= b_norm[None, :]
-    return BatchedPcgResult(Alpha, int(iters), float(rel), col_iters, col_rel,
-                            agg_status, tuple(col_status))
+    def status(j):
+        if not nonzero[j]:
+            return PcgStatus.ZERO_RHS
+        if col_rel[j] <= tol:
+            return PcgStatus.CONVERGED
+        return PcgStatus.BREAKDOWN if broke[j] else PcgStatus.MAX_ITERS
+
+    col_status = tuple(status(j) for j in range(num_rhs))
+    agg_status = next((s for s in (PcgStatus.BREAKDOWN, PcgStatus.MAX_ITERS, PcgStatus.CONVERGED)
+                       if s in col_status), PcgStatus.ZERO_RHS)
+    return BatchedPcgResult(Alpha, int(iters), float(col_rel.max()), col_iters, col_rel,
+                            agg_status, col_status)
 
 
 # ----------------------------------------------------------------------------
@@ -480,7 +495,13 @@ def nystrom_pcg_solve_batched(
     factors: NystromFactors | None = None, tol: float = 1e-8, max_iters: int = 200,
     k_tile: int = 1024, device: Literal["cpu", "cuda"] = "cpu",
 ) -> BatchedPcgResult:
-    """Solve (K + lam I) Alpha = B column-wise with per-column convergence masking."""
+    """Solve (K + lam I) Alpha = B column-wise with per-column convergence masking.
+
+    Every reported residual is recomputed from the returned Alpha (one extra kernel product), so
+    CONVERGED means the true relative residual is <= tol. A column that only met tol on CG's
+    running estimate restarts from its true residual, within max_iters. If tol is below what
+    float64 can reach for this K + lam I, the status is MAX_ITERS with the residual achieved.
+    """
     dev = _resolve_device(device)
     Xa, Bm, lam, kernel, gamma, U, L, tol, max_iters, kt = _prep_pcg(
         X, B, lam, kernel, gamma, factors, tol, max_iters, k_tile)

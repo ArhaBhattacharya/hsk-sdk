@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections import deque
 from typing import Literal
 
@@ -17,6 +18,7 @@ from ..engine import (
     _splitmix64,
     rsvd_certified,
 )
+from ._ids import IdLedger
 
 try:
     from sklearn.base import BaseEstimator, TransformerMixin
@@ -58,6 +60,7 @@ __all__ = [
 _FOLD_SALT = 0xF01DF01DF01DF01D
 _GOLDEN = np.uint64(0x9E3779B97F4A7C15)
 _U64 = np.uint64
+_MAX_ID_BREAKS = 1 << 21  # 32 MB: past this, a folded estimator stops recording which rows it holds
 
 
 def _validate_2d_input(X, caller: str) -> tuple[int, int, bool]:
@@ -154,6 +157,11 @@ def _update_dense_row_runs(
     if breaks.size == 0:
         sketch.update_dense_block(mat_sorted, row_offset=int(r_sorted[0]), col_offset=0, scale=scale)
         return
+    # Each run is a separate update, so check all of them before the first one changes the sketch.
+    with np.errstate(invalid="ignore"):
+        peak = max(abs(float(mat.max())), abs(float(mat.min())))  # NaN if any entry is NaN
+    if not math.isfinite(peak * abs(scale)):
+        raise ValueError("values must be finite")
     prev = 0
     for brk in breaks:
         b = int(brk)
@@ -239,7 +247,8 @@ def _update_folded_sketch(
         return
     uniq_b, inv = np.unique(buckets, return_inverse=True)
     if uniq_b.size == bm:
-        agg = arr * signs[:, None]
+        agg = np.empty_like(arr)
+        agg[inv] = arr * signs[:, None]  # uniq_b is sorted, so each row moves to its own bucket's place
     else:
         P = sp.csr_matrix(
             (signs, (inv, np.arange(bm, dtype=np.int64))),
@@ -266,7 +275,70 @@ def _update_folded_sketch(
         _update_dense_row_runs(sketch, agg, uniq_b, scale=scale, is_sorted=True)
 
 
-class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
+def _check_row_ids(row_ids, bm: int) -> np.ndarray:
+    rids = _as_index_array(row_ids, "row_ids")
+    if rids.shape[0] != bm:
+        raise ValueError("row_ids length must match X.shape[0]")
+    if rids.size and rids.min() < 0:
+        raise IndexError("row_ids must be non-negative")
+    return rids
+
+
+def _id_counts(rids: np.ndarray):
+    """Distinct IDs and how often each occurs, in the form `IdLedger` takes."""
+    lo, hi = int(rids[0]), int(rids[-1])
+    if hi - lo == rids.size - 1 and bool((rids[1:] > rids[:-1]).all()):
+        return range(lo, hi + 1), 1.0
+    return np.unique(rids, return_counts=True)
+
+
+class _RowIds:
+    """Row-ID rules shared by the streaming estimators.
+
+    Default IDs continue after the highest ID ever used, so rows added after an `unlearn` cannot land
+    on live ones. `unlearn` may omit `row_ids` only while a single default batch is held, because
+    that is the only case where "rows 0..b-1" is unambiguous.
+    """
+
+    def _reset_row_ids(self, n_default: int = 0) -> None:
+        self._next_row_id: int | None = n_default  # None: unknown (state saved by v0.3.0)
+        self._sole_batch_rows: int = n_default
+
+    def _ids_to_add(self, row_ids, bm: int) -> np.ndarray:
+        if row_ids is not None:
+            return _check_row_ids(row_ids, bm)
+        if self._next_row_id is None:
+            raise ValueError(
+                "this estimator was saved by v0.3.0, which did not record which row IDs were used; pass row_ids")
+        return np.arange(self._next_row_id, self._next_row_id + bm, dtype=np.int64)
+
+    def _ids_to_remove(self, row_ids, bm: int) -> np.ndarray:
+        if row_ids is not None:
+            return _check_row_ids(row_ids, bm)
+        if bm > self._sole_batch_rows:
+            raise ValueError(
+                "unlearn() needs row_ids: it can only default to rows 0..b-1 while the estimator holds "
+                "one batch that was added without row_ids")
+        return np.arange(bm, dtype=np.int64)
+
+    def _note_added(self, row_ids, rids: np.ndarray) -> None:
+        first_default = row_ids is None and self._next_row_id == 0
+        self._sole_batch_rows = int(rids.size) if first_default else 0
+        if self._next_row_id is not None:
+            self._next_row_id = max(self._next_row_id, int(rids.max()) + 1)
+
+    def _note_merged(self, other: "_RowIds") -> None:
+        a, b = self._next_row_id, other._next_row_id
+        self._next_row_id = None if a is None or b is None else max(a, b)
+        self._sole_batch_rows = 0
+
+
+_ROWS_OVERLAP = ("row_ids overlap: both estimators hold row {}. Merging would add those rows together; give each "
+                 "worker its own row_ids in partial_fit()")
+_ROWS_NOT_HELD = "row_ids include rows this estimator does not hold (never added, or already unlearned)"
+
+
+class HSKTruncatedSVD(_RowIds, TransformerMixin, BaseEstimator):
     """Truncated SVD backed by hsk certified Block Krylov (batch) and StreamingSketch (streaming/unlearning)."""
 
     def __init__(
@@ -336,6 +408,8 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         self._singular_values: np.ndarray | None = None
         self._explained_variance: np.ndarray | None = None
         self._explained_variance_ratio: np.ndarray | None = None
+        self._reset_row_ids()
+        self._rows: IdLedger | None = IdLedger()  # row ID -> times added; None: not known
         self._fold_cache: dict = {}
         self._dirty: bool = False
         self._fitted: bool = False
@@ -402,6 +476,9 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         self.n_features_in_ = sketch.p.n
         self.n_samples_seen_ = sketch.p.m
         self.n_components = sketch.p.rank
+        self._reset_row_ids(sketch.p.m)
+        self._sole_batch_rows = 0
+        self._rows = None
         self._col_sum = None
         self._col_sum_sq = None
         self._fitted = True
@@ -471,6 +548,8 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         self.sketch_ = sk
         self.n_features_in_ = n
         self.n_samples_seen_ = m
+        self._reset_row_ids(m)
+        self._rows.add(range(m), 1.0)
         if is_sp:
             self._col_sum, self._col_sum_sq = _sparse_col_sum_and_sum_sq(X, n)
         else:
@@ -485,20 +564,25 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
     def partial_fit(self, X, row_ids=None, y=None):
         p = self._validate_params()
         bm, n, is_sp = _validate_2d_input(X, "HSKTruncatedSVD.partial_fit")
-        if getattr(self, "sketch_", None) is None:
+        first = getattr(self, "sketch_", None) is None
+        if first:
             if getattr(self, "_fitted", False):
                 raise RuntimeError("Cannot partial_fit after certified fit; re-initialize with mode='streaming'")
             self._reset_fit_state()
+        elif n != self.n_features_in_:
+            raise ValueError(f"X has {n} features, expected {self.n_features_in_}")
+        rids = self._ids_to_add(row_ids, bm)
+
+        # The estimator itself changes only after the sketch has accepted the whole batch.
+        sk = self.sketch_
+        if first:
             if p["row_buckets"] is not None:
                 m_sk = p["row_buckets"]
             elif p["n_rows"] is not None:
                 m_sk = p["n_rows"]
-            elif row_ids is not None:
-                rids_tmp = _as_index_array(row_ids, "row_ids")
-                m_sk = max(bm, int(rids_tmp.max()) + 1) if rids_tmp.size else bm
             else:
-                m_sk = bm
-            self.sketch_ = StreamingSketch(
+                m_sk = max(bm, int(rids.max()) + 1)
+            sk = StreamingSketch(
                 m_sk,
                 n,
                 p["n_components"],
@@ -508,26 +592,11 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
                 seed=p["seed"],
                 device=p["device"],
             )
-            self.n_features_in_ = n
-            self._col_sum = np.zeros(n, dtype=np.float64)
-            self._col_sum_sq = np.zeros(n, dtype=np.float64)
-        elif n != self.n_features_in_:
-            raise ValueError(f"X has {n} features, expected {self.n_features_in_}")
-
-        if row_ids is not None:
-            rids = _as_index_array(row_ids, "row_ids")
-            if rids.shape[0] != bm:
-                raise ValueError("row_ids length must match X.shape[0]")
-            if rids.size and rids.min() < 0:
-                raise IndexError("row_ids must be non-negative")
-        else:
-            rids = np.arange(self.n_samples_seen_, self.n_samples_seen_ + bm, dtype=np.int64)
-
         if p["row_buckets"] is not None:
             if not hasattr(self, "_fold_cache"):
                 self._fold_cache = {}
             _update_folded_sketch(
-                self.sketch_,
+                sk,
                 X,
                 is_sp,
                 rids,
@@ -537,13 +606,20 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
                 fold_cache=self._fold_cache,
             )
         else:
-            if rids.size and rids.max() >= self.sketch_.p.m:
+            if rids.max() >= sk.p.m:
                 raise IndexError(
-                    f"row_ids max ({int(rids.max())}) >= sketch rows ({self.sketch_.p.m}); "
-                    "pass row_buckets or n_rows for multi-batch streaming"
+                    f"row_ids max ({int(rids.max())}) >= sketch rows ({sk.p.m}); pass row_buckets or n_rows for "
+                    "multi-batch streaming, or row_ids to reuse IDs that unlearn() has freed"
                 )
-            _update_sketch_dense_or_sparse(self.sketch_, X, is_sp, rids, scale=1.0)
+            _update_sketch_dense_or_sparse(sk, X, is_sp, rids, scale=1.0)
 
+        if first:
+            self.sketch_ = sk
+            self.n_features_in_ = n
+            self._col_sum = np.zeros(n, dtype=np.float64)
+            self._col_sum_sq = np.zeros(n, dtype=np.float64)
+        self._note_added(row_ids, rids)
+        self._track_rows(*_id_counts(rids))
         self.n_samples_seen_ += bm
         if self._col_sum is not None and self._col_sum_sq is not None:
             if is_sp:
@@ -558,7 +634,18 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         self._fitted = True
         return self
 
+    def _track_rows(self, ids, count) -> None:
+        if self._rows is not None:
+            self._rows.add(ids, count)
+            self._bound_row_tracking()
+
+    def _bound_row_tracking(self) -> None:
+        # Folded row IDs come from an unbounded range, so exact tracking has to stop somewhere.
+        if self.row_buckets is not None and self._rows.size > _MAX_ID_BREAKS:
+            self._rows = None
+
     def unlearn(self, X, row_ids=None):
+        """Remove rows added earlier. `row_ids` may be omitted only while a single default batch is held."""
         if getattr(self, "sketch_", None) is None:
             raise RuntimeError("unlearn requires a streaming sketch (mode='streaming' or partial_fit)")
         p = self._validate_params()
@@ -566,14 +653,16 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         if n != self.n_features_in_:
             raise ValueError(f"X has {n} features, expected {self.n_features_in_}")
 
-        if row_ids is not None:
-            rids = _as_index_array(row_ids, "row_ids")
-            if rids.shape[0] != bm:
-                raise ValueError("row_ids length must match X.shape[0]")
-            if rids.size and rids.min() < 0:
-                raise IndexError("row_ids must be non-negative")
-        else:
-            rids = np.arange(bm, dtype=np.int64)
+        rids = self._ids_to_remove(row_ids, bm)
+        if p["row_buckets"] is not None and self._next_row_id is None:
+            raise RuntimeError(
+                "this folded estimator holds rows saved by v0.3.0, which could store dense rows in the wrong "
+                "buckets, so they cannot be removed reliably; refit it from the remaining rows")
+        if p["row_buckets"] is None and rids.max() >= self.sketch_.p.m:
+            raise IndexError("row_ids outside [0, m)")
+        ids, count = _id_counts(rids)
+        if self._rows is not None and (self._rows.weights(ids) < count).any():
+            raise ValueError(_ROWS_NOT_HELD)
 
         if p["row_buckets"] is not None:
             if not hasattr(self, "_fold_cache"):
@@ -589,10 +678,10 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
                 fold_cache=self._fold_cache,
             )
         else:
-            if rids.size and rids.max() >= self.sketch_.p.m:
-                raise IndexError("row_ids outside [0, m)")
             _update_sketch_dense_or_sparse(self.sketch_, X, is_sp, rids, scale=-1.0)
 
+        self._sole_batch_rows = 0
+        self._track_rows(ids, -count)
         self.n_samples_seen_ = max(0, self.n_samples_seen_ - bm)
         if self._col_sum is not None and self._col_sum_sq is not None:
             if is_sp:
@@ -611,7 +700,22 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
             raise TypeError("other must be an HSKTruncatedSVD instance")
         if getattr(self, "sketch_", None) is None or getattr(other, "sketch_", None) is None:
             raise RuntimeError("Both estimators must hold streaming sketches to merge")
+        if self._rows is None or other._rows is None:
+            warnings.warn(
+                "cannot check that the two estimators hold different rows (row IDs are not recorded for an "
+                "estimator built from a sketch, saved by v0.3.0, or folding over about a million scattered "
+                "IDs); rows present in both would be added together", RuntimeWarning, stacklevel=2)
+        else:
+            shared = self._rows.first_shared(other._rows)
+            if shared is not None:
+                raise ValueError(_ROWS_OVERLAP.format(shared))
         self.sketch_.merge(other.sketch_)
+        self._note_merged(other)
+        if self._rows is not None and other._rows is not None:
+            self._rows.update(other._rows)
+            self._bound_row_tracking()
+        else:
+            self._rows = None
         self.n_samples_seen_ += other.n_samples_seen_
         if self._col_sum is not None and other._col_sum is not None:
             self._col_sum = self._col_sum + other._col_sum
@@ -648,11 +752,12 @@ class HSKTruncatedSVD(TransformerMixin, BaseEstimator):
         return state
 
     def __setstate__(self, state):
+        self.__dict__.update({"_next_row_id": None, "_sole_batch_rows": 0, "_rows": None})  # absent in v0.3.0
         self.__dict__.update(state)
         self._fold_cache = {}
 
 
-class HSKPCA(TransformerMixin, BaseEstimator):
+class HSKPCA(_RowIds, TransformerMixin, BaseEstimator):
     """Streaming & certified PCA with O(m+n) implicit rank-1 mean / rank-2 recommender bias probing."""
 
     def __init__(
@@ -730,6 +835,7 @@ class HSKPCA(TransformerMixin, BaseEstimator):
         self._singular_values: np.ndarray | None = None
         self._explained_variance: np.ndarray | None = None
         self._explained_variance_ratio: np.ndarray | None = None
+        self._reset_row_ids()
         self._centering_dirty: bool = False
         self._dirty: bool = False
         self._fitted: bool = False
@@ -781,12 +887,13 @@ class HSKPCA(TransformerMixin, BaseEstimator):
         has_u1 = bool(np.any(u1 != 0.0))
         has_u2 = bool(np.any(u2 != 0.0))
         if not has_u1 and not has_u2:
-            self.sketch_.set_state(self.raw_sketch_.yt, self.raw_sketch_.w)
+            self.sketch_.set_state(self.raw_sketch_.yt, self.raw_sketch_.w, rng=self.raw_sketch_.rng)
             return
 
         p = self.sketch_.p
         if self._probe_sketch is None or self._probe_sketch.p != p:
-            self._probe_sketch = StreamingSketch(
+            # Same class as the data: an unpickled estimator may come from the other backend.
+            self._probe_sketch = type(self.raw_sketch_)(
                 p.m, p.n, p.rank, p.oversample, p.core_factor, p.c_factor, p.seed, device=self.device
             )
         probe = self._probe_sketch
@@ -814,7 +921,7 @@ class HSKPCA(TransformerMixin, BaseEstimator):
             yt_c -= om_ones[:, None] * u2[None, :]
             w_c -= psi_u2[:, None] * np.ones((1, p.n), dtype=np.float64)
 
-        self.sketch_.set_state(yt_c, w_c)
+        self.sketch_.set_state(yt_c, w_c, rng=self.raw_sketch_.rng)
 
     def _ensure_finalized(self):
         if not getattr(self, "_fitted", False):
@@ -894,6 +1001,7 @@ class HSKPCA(TransformerMixin, BaseEstimator):
         self._row_sum = rs
         self._col_sum = cs
         self._row_refcount = np.ones(m, dtype=np.int64)
+        self._reset_row_ids(m)
 
         if p["mode"] == "certified":
             X_mat = X if (is_sp or isinstance(X, np.ndarray)) else np.asarray(X, dtype=np.float64)
@@ -995,47 +1103,41 @@ class HSKPCA(TransformerMixin, BaseEstimator):
     def partial_fit(self, X, row_ids=None, y=None):
         p = self._validate_params()
         bm, n, is_sp = _validate_2d_input(X, "HSKPCA.partial_fit")
-        if getattr(self, "raw_sketch_", None) is None:
+        first = getattr(self, "raw_sketch_", None) is None
+        if first:
             if getattr(self, "_fitted", False):
                 raise RuntimeError("Cannot partial_fit after certified fit; re-initialize with mode='streaming'")
             self._reset_fit_state()
-            if p["n_rows"] is not None:
-                m_sk = p["n_rows"]
-            elif row_ids is not None:
-                rids_tmp = _as_index_array(row_ids, "row_ids")
-                m_sk = max(bm, int(rids_tmp.max()) + 1) if rids_tmp.size else bm
-            else:
-                m_sk = bm
-            self.raw_sketch_ = StreamingSketch(
-                m_sk, n, p["n_components"], oversample=p["oversample"],
-                core_factor=p["core_factor"], c_factor=p["c_factor"], seed=p["seed"], device=p["device"]
+        elif n != self.n_features_in_:
+            raise ValueError(f"X has {n} features, expected {self.n_features_in_}")
+        rids = self._ids_to_add(row_ids, bm)
+
+        # The estimator itself changes only after the sketch has accepted the whole batch.
+        raw = self.raw_sketch_
+        if first:
+            m_sk = p["n_rows"] if p["n_rows"] is not None else max(bm, int(rids.max()) + 1)
+            raw, centred = (
+                StreamingSketch(
+                    m_sk, n, p["n_components"], oversample=p["oversample"],
+                    core_factor=p["core_factor"], c_factor=p["c_factor"], seed=p["seed"], device=p["device"]
+                )
+                for _ in range(2)
             )
-            self.sketch_ = StreamingSketch(
-                m_sk, n, p["n_components"], oversample=p["oversample"],
-                core_factor=p["core_factor"], c_factor=p["c_factor"], seed=p["seed"], device=p["device"]
-            )
+        if rids.max() >= raw.p.m:
+            if row_ids is not None:
+                raise IndexError("row_ids outside [0, m)")
+            raise IndexError(
+                "batch exceeds sketch rows; pass n_rows, or row_ids to reuse IDs that unlearn() has freed")
+        _update_sketch_dense_or_sparse(raw, X, is_sp, rids, scale=1.0)
+
+        if first:
+            self.raw_sketch_, self.sketch_ = raw, centred
             self.n_features_in_ = n
             self._row_sum = np.zeros(m_sk, dtype=np.float64)
             self._col_sum = np.zeros(n, dtype=np.float64)
             self._row_refcount = np.zeros(m_sk, dtype=np.int64)
-        elif n != self.n_features_in_:
-            raise ValueError(f"X has {n} features, expected {self.n_features_in_}")
-
-        assert self.sketch_ is not None
         assert self._row_sum is not None and self._col_sum is not None and self._row_refcount is not None
-
-        if row_ids is not None:
-            rids = _as_index_array(row_ids, "row_ids")
-            if rids.shape[0] != bm:
-                raise ValueError("row_ids length must match X.shape[0]")
-            if rids.size and (rids.min() < 0 or rids.max() >= self.raw_sketch_.p.m):
-                raise IndexError("row_ids outside [0, m)")
-        else:
-            rids = np.arange(self.n_samples_seen_, self.n_samples_seen_ + bm, dtype=np.int64)
-            if rids.size and rids.max() >= self.raw_sketch_.p.m:
-                raise IndexError("batch exceeds sketch rows; pass n_rows or row_ids")
-
-        _update_sketch_dense_or_sparse(self.raw_sketch_, X, is_sp, rids, scale=1.0)
+        self._note_added(row_ids, rids)
         rs, cs = _row_col_sums(X, is_sp)
         np.add.at(self._row_sum, rids, rs)
         self._col_sum += cs
@@ -1048,30 +1150,27 @@ class HSKPCA(TransformerMixin, BaseEstimator):
         return self
 
     def unlearn(self, X, row_ids=None):
+        """Remove rows added earlier. `row_ids` may be omitted only while a single default batch is held."""
         if getattr(self, "raw_sketch_", None) is None or getattr(self, "sketch_", None) is None:
             raise RuntimeError("HSKPCA.unlearn() requires streaming state (mode='streaming' or partial_fit)")
         bm, n, is_sp = _validate_2d_input(X, "HSKPCA.unlearn")
         if n != self.n_features_in_:
             raise ValueError(f"X has {n} features, expected {self.n_features_in_}")
 
-        if row_ids is not None:
-            rids = _as_index_array(row_ids, "row_ids")
-            if rids.shape[0] != bm:
-                raise ValueError("row_ids length must match X.shape[0]")
-            if rids.size and (rids.min() < 0 or rids.max() >= self.raw_sketch_.p.m):
-                raise IndexError("row_ids outside [0, m)")
-        else:
-            rids = np.arange(bm, dtype=np.int64)
-            if rids.size and rids.max() >= self.raw_sketch_.p.m:
-                raise IndexError("batch exceeds sketch rows")
+        assert self._row_sum is not None and self._col_sum is not None and self._row_refcount is not None
+        rids = self._ids_to_remove(row_ids, bm)
+        if rids.max() >= self.raw_sketch_.p.m:
+            raise IndexError("row_ids outside [0, m)")
+        uniq, count = np.unique(rids, return_counts=True)
+        if (self._row_refcount[uniq] < count).any():
+            raise ValueError(_ROWS_NOT_HELD)
 
         _update_sketch_dense_or_sparse(self.raw_sketch_, X, is_sp, rids, scale=-1.0)
-        assert self._row_sum is not None and self._col_sum is not None and self._row_refcount is not None
+        self._sole_batch_rows = 0
         rs, cs = _row_col_sums(X, is_sp)
         np.add.at(self._row_sum, rids, -rs)
         self._col_sum -= cs
-        np.add.at(self._row_refcount, rids, -1)
-        np.maximum(self._row_refcount, 0, out=self._row_refcount)
+        self._row_refcount[uniq] -= count
         self.n_samples_seen_ = int(np.sum(self._row_refcount > 0))
         self._compute_biases()
         self._centering_dirty = True
@@ -1083,10 +1182,15 @@ class HSKPCA(TransformerMixin, BaseEstimator):
             raise TypeError("other must be an HSKPCA instance")
         if getattr(self, "raw_sketch_", None) is None or getattr(other, "raw_sketch_", None) is None:
             raise RuntimeError("Both HSKPCA estimators must hold streaming state to merge")
-        self.raw_sketch_.merge(other.raw_sketch_)
         assert self._row_sum is not None and other._row_sum is not None
         assert self._col_sum is not None and other._col_sum is not None
         assert self._row_refcount is not None and other._row_refcount is not None
+        if self._row_refcount.shape == other._row_refcount.shape:
+            shared = np.flatnonzero((self._row_refcount > 0) & (other._row_refcount > 0))
+            if shared.size:
+                raise ValueError(_ROWS_OVERLAP.format(int(shared[0])))
+        self.raw_sketch_.merge(other.raw_sketch_)
+        self._note_merged(other)
         self._row_sum = self._row_sum + other._row_sum
         self._col_sum = self._col_sum + other._col_sum
         self._row_refcount = self._row_refcount + other._row_refcount
@@ -1123,6 +1227,11 @@ class HSKPCA(TransformerMixin, BaseEstimator):
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        if "_next_row_id" not in state:  # saved by v0.3.0; the reference counts still say which rows are live
+            count = state.get("_row_refcount")
+            live = np.flatnonzero(count) if count is not None else np.zeros(0)
+            self._reset_row_ids(int(live[-1]) + 1 if live.size else 0)
+            self._sole_batch_rows = 0
 
 
 def hsk_preconditioner(V: np.ndarray, S: np.ndarray, lam: float) -> spla.LinearOperator:
@@ -1266,17 +1375,23 @@ class HSKDriftDetector(BaseEstimator):
         return rr, cc, arr[rr, cc]
 
     @staticmethod
+    def _checked(score: float) -> float:
+        """Pass a finite score, or NaN ("no baseline yet"). An overflow must never read as "normal"."""
+        if math.isinf(score):
+            raise FloatingPointError("HSKDriftDetector: the anomaly score is not finite")
+        return score
+
+    @staticmethod
     def _sanitize_score(score: float) -> float:
-        return score if math.isfinite(score) else 0.0
+        return 0.0 if math.isnan(score) else score
 
     def _compute_z(self, score: float) -> float:
-        if not math.isfinite(score) or len(self._score_history) < self._min_history:
+        if math.isnan(score) or len(self._score_history) < self._min_history:
             return 0.0
         hist = np.asarray(self._score_history, dtype=np.float64)
         mu = float(np.mean(hist))
         sd = max(float(np.std(hist)), 1e-6)
-        z = (score - mu) / sd
-        return z if math.isfinite(z) else 0.0
+        return (score - mu) / sd
 
     def partial_fit(self, X, y=None):
         p = self._validate_params()
@@ -1306,7 +1421,7 @@ class HSKDriftDetector(BaseEstimator):
         self._z_threshold = p["z_threshold"]
         self._min_history = p["min_history"]
 
-        raw_score = float(self.stream_.push(r, c, v))
+        raw_score = self._checked(float(self.stream_.push(r, c, v)))
         v_arr = np.asarray(v, dtype=np.float64)
         has_nonzero = bool(v_arr.size > 0 and np.any(v_arr != 0.0))
         score = self._sanitize_score(raw_score) if has_nonzero else 0.0
@@ -1321,7 +1436,7 @@ class HSKDriftDetector(BaseEstimator):
 
     def _score_single(self, batch) -> tuple[float, bool]:
         coo = self._to_coo(batch)
-        raw_score = float(self.stream_.anomaly_score(coo))
+        raw_score = self._checked(float(self.stream_.anomaly_score(coo)))
         v_arr = np.asarray(coo[2], dtype=np.float64)
         has_nonzero = bool(v_arr.size > 0 and np.any(v_arr != 0.0))
         return raw_score, has_nonzero
@@ -1342,8 +1457,7 @@ class HSKDriftDetector(BaseEstimator):
     def score_z(self, X=None) -> np.ndarray:
         self._ensure_fitted()
         if X is None:
-            val = self.last_z_score_ if math.isfinite(self.last_z_score_) else 0.0
-            return np.array([val], dtype=np.float64)
+            return np.array([self.last_z_score_], dtype=np.float64)
         if isinstance(X, list):
             out = []
             for b in X:

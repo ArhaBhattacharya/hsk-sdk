@@ -143,6 +143,16 @@ inline std::uint64_t splitmix64(std::uint64_t x) {      // stateless mixer: mix(
   return x ^ (x >> 31);
 }
 
+// Salts for probes that must not repeat the caller's test matrix (same values in engine.py).
+constexpr std::uint64_t kCertificateSalt = 0xC3A5C85C97CB3127ULL;
+constexpr std::uint64_t kSpectralSalt = 0x9AE16A3B2F90404FULL;
+
+// A seed whose stream is unrelated to the one `seed` gives. XOR alone is not enough: the per-column
+// salts are XORs of the same constants, so they can cancel.
+inline std::uint64_t mix_seed(std::uint64_t seed, std::uint64_t salt = 0) {
+  return splitmix64(seed ^ salt);
+}
+
 // Stateless counter-based Box-Muller Gaussian generator (matches CUDA kernel_fill_gaussian_f64).
 inline void fill_gaussian_splitmix64(double* dst, std::size_t count, std::uint64_t seed) {
   constexpr std::uint64_t kGolden = 0x9E3779B97F4A7C15ULL;
@@ -577,6 +587,42 @@ inline void add_from_bytes(double* HSK_RESTRICT dst, const std::uint8_t* src, st
   }
 }
 
+// Whether `count` doubles in a (possibly unaligned) byte buffer are finite, alone or added to `dst`.
+inline bool finite_from_bytes(const std::uint8_t* src, std::size_t count, const double* dst = nullptr) {
+  for (std::size_t i = 0; i < count; ++i) {
+    const double v = load_pod<double>(src, i * 8);
+    if (!std::isfinite(dst != nullptr ? dst[i] + v : v)) return false;
+  }
+  return true;
+}
+
+// po = pa + pb in one pass. Verifies both input checksums and that the sum is finite; returns its checksum.
+inline std::uint64_t merge_payloads(const std::uint8_t* pa, std::uint64_t sum_a,
+                                    const std::uint8_t* pb, std::uint64_t sum_b,
+                                    std::uint8_t* po, std::size_t total) {
+  Checksum ca, cb, co;
+  constexpr std::size_t kBlock = 256;
+  double ta[kBlock], tb[kBlock];
+  bool finite = true;
+  for (std::size_t i = 0; i < total; i += kBlock) {
+    const std::size_t c = std::min(kBlock, total - i);
+    std::memcpy(ta, pa + i * 8, c * 8);
+    std::memcpy(tb, pb + i * 8, c * 8);
+    ca.doubles(ta, c);
+    cb.doubles(tb, c);
+    for (std::size_t k = 0; k < c; ++k) {
+      ta[k] += tb[k];
+      finite = finite && std::isfinite(ta[k]);
+    }
+    co.doubles(ta, c);
+    std::memcpy(po + i * 8, ta, c * 8);
+  }
+  if (ca.digest() != sum_a) throw std::runtime_error("hsk blob: first sketch is corrupt (checksum)");
+  if (cb.digest() != sum_b) throw std::runtime_error("hsk blob: second sketch is corrupt (checksum)");
+  if (!finite) throw std::invalid_argument("hsk merge: the merged sketch would not be finite");
+  return co.digest();
+}
+
 // out = a + b (HSK1), single fused pass: verifies both input checksums and computes the output's.
 // `out` must have exactly nout == na bytes and must not alias a or b.
 inline void merge_blobs(const std::uint8_t* a, std::size_t na, const std::uint8_t* b, std::size_t nb,
@@ -587,27 +633,9 @@ inline void merge_blobs(const std::uint8_t* a, std::size_t na, const std::uint8_
     throw std::invalid_argument(std::string("incompatible sketches: parameter '") + bad + "' differs");
   if (out == nullptr || nout != na) throw std::invalid_argument("hsk merge: bad output buffer size");
 
-  const std::size_t total = payload_doubles(ha);
-  const std::uint8_t* pa = a + kHeaderBytes;
-  const std::uint8_t* pb = b + kHeaderBytes;
-  std::uint8_t* po = out + kHeaderBytes;
-  Checksum ca, cb, co;
-  constexpr std::size_t kBlock = 256;
-  double ta[kBlock], tb[kBlock];
-  for (std::size_t i = 0; i < total; i += kBlock) {
-    const std::size_t c = std::min(kBlock, total - i);
-    std::memcpy(ta, pa + i * 8, c * 8);
-    std::memcpy(tb, pb + i * 8, c * 8);
-    ca.doubles(ta, c);
-    cb.doubles(tb, c);
-    for (std::size_t k = 0; k < c; ++k) ta[k] += tb[k];
-    co.doubles(ta, c);
-    std::memcpy(po + i * 8, ta, c * 8);
-  }
-  if (ca.digest() != ha.checksum) throw std::runtime_error("hsk blob: first sketch is corrupt (checksum)");
-  if (cb.digest() != hb.checksum) throw std::runtime_error("hsk blob: second sketch is corrupt (checksum)");
   BlobHeader hout = ha;
-  hout.checksum = co.digest();
+  hout.checksum = merge_payloads(a + kHeaderBytes, ha.checksum, b + kHeaderBytes, hb.checksum,
+                                 out + kHeaderBytes, payload_doubles(ha));
   write_header(out, hout);
 }
 
@@ -627,27 +655,9 @@ inline void merge_blobs_any(const std::uint8_t* a, std::size_t na,
   }
   if (out == nullptr || nout != na) throw std::invalid_argument("hsk merge: bad output buffer size");
 
-  const std::size_t total = payload_doubles(ha);
-  const std::uint8_t* pa = a + kHeaderBytesV2;
-  const std::uint8_t* pb = b + kHeaderBytesV2;
-  std::uint8_t* po = out + kHeaderBytesV2;
-  Checksum ca, cb, co;
-  constexpr std::size_t kBlock = 256;
-  double ta[kBlock], tb[kBlock];
-  for (std::size_t i = 0; i < total; i += kBlock) {
-    const std::size_t c = std::min(kBlock, total - i);
-    std::memcpy(ta, pa + i * 8, c * 8);
-    std::memcpy(tb, pb + i * 8, c * 8);
-    ca.doubles(ta, c);
-    cb.doubles(tb, c);
-    for (std::size_t k = 0; k < c; ++k) ta[k] += tb[k];
-    co.doubles(ta, c);
-    std::memcpy(po + i * 8, ta, c * 8);
-  }
-  if (ca.digest() != ha.checksum) throw std::runtime_error("hsk blob: first sketch is corrupt (checksum)");
-  if (cb.digest() != hb.checksum) throw std::runtime_error("hsk blob: second sketch is corrupt (checksum)");
   BlobHeaderV2 hout = ha;
-  hout.checksum = co.digest();
+  hout.checksum = merge_payloads(a + kHeaderBytesV2, ha.checksum, b + kHeaderBytesV2, hb.checksum,
+                                 out + kHeaderBytesV2, payload_doubles(ha));
   write_header_v2(out, hout);
 }
 
@@ -655,6 +665,20 @@ inline void merge_blobs_any(const std::uint8_t* a, std::size_t na,
 // ---- END PURE HELPERS ----
 
 namespace detail {
+
+// Entries in [1 / kSafeScale, kSafeScale] can be squared twice and summed without overflow or underflow.
+constexpr double kSafeScale = 1606938044258990275541962092341162602522202993782792835301376.0;  // 2^200
+
+// A power of two near `peak` when squares of such values are unsafe, else 1. Dividing by it is exact.
+inline double safe_pow2_scale(double peak) {
+  if (peak == 0.0 || !std::isfinite(peak) || (peak >= 1.0 / kSafeScale && peak <= kSafeScale)) return 1.0;
+  return std::ldexp(1.0, std::ilogb(peak));
+}
+
+template <class Derived>
+double peak_abs(const Eigen::MatrixBase<Derived>& M) {
+  return M.size() > 0 ? static_cast<double>(M.cwiseAbs().maxCoeff()) : 0.0;
+}
 
 // Dispatch small SVDs (min(rows, cols) <= 48) to JacobiSVD; larger to BDCSVD.
 inline void compute_thin_svd(const MatrixXd& M, VectorXd& S_out, MatrixXd& U_out, MatrixXd& V_out) {
@@ -720,6 +744,8 @@ inline MatrixXd orth_householder(const MatrixXd& M) {
 
 // Thin orthonormal basis of range(M): CholQR2 when well-conditioned, else HouseholderQR on unmutated copy.
 inline MatrixXd orth(const MatrixXd& M) {
+  const double scale = safe_pow2_scale(peak_abs(M));  // the basis does not depend on it, the norms below do
+  if (scale != 1.0) return orth(M / scale);
   if (M.rows() >= 2 * M.cols() && M.cols() >= 2) {
     MatrixXd Q = M;
     if (cholqr2_inplace(Q)) return Q;
@@ -733,6 +759,12 @@ template <class Derived>
 inline SvdResult svd_from_Bt(const MatrixXd& Q, const Eigen::MatrixBase<Derived>& Bt, Index k) {
   const Index n = Bt.rows(), l = Bt.cols();
   k = std::min<Index>(k, l);
+  const double scale = safe_pow2_scale(peak_abs(Bt));
+  if (scale != 1.0) {
+    SvdResult r = svd_from_Bt(Q, MatrixXd(Bt / scale), k);
+    r.S *= scale;
+    return r;
+  }
   if (n >= 2 * l && l >= 2) {
     MatrixXd Qb = Bt;
     MatrixXd Rb(l, l);
@@ -2392,6 +2424,8 @@ inline void guarded_orth_against(MatrixXd& Z, const MatrixXd& K, Index k_filled,
                                  std::uint64_t base_salt, MatrixXd& Q_out) {
   const Index n = Z.rows(), cols = Z.cols();
   const Index max_orth = std::min(cols, n - k_filled);
+  // Mixed first: base_salt ^ (counter * constant) can cancel to the user's seed.
+  const std::uint64_t base = mix_seed(base_salt);
   std::uint64_t salt_ctr = 1;
 
   auto project_out_K = [&](Eigen::Ref<MatrixXd> B) {
@@ -2407,7 +2441,7 @@ inline void guarded_orth_against(MatrixXd& Z, const MatrixXd& K, Index k_filled,
   for (Index j = 0; j < max_orth; ++j) {
     if (Z.col(j).norm() <= tol) {
       fill_gaussian_splitmix64(Z.col(j).data(), static_cast<std::size_t>(n),
-                               base_salt ^ (salt_ctr++ * 0x9E3779B97F4A7C15ULL));
+                               mix_seed(base, salt_ctr++ * 0x9E3779B97F4A7C15ULL));
       project_out_K(Z.col(j));
     }
   }
@@ -2420,7 +2454,7 @@ inline void guarded_orth_against(MatrixXd& Z, const MatrixXd& K, Index k_filled,
   for (Index j = 0; j < max_orth; ++j) {
     if (std::abs(R(j, j)) <= tol) {
       fill_gaussian_splitmix64(Q_out.col(j).data(), static_cast<std::size_t>(n),
-                               base_salt ^ (salt_ctr++ * 0xBF58476D1CE4E5B9ULL));
+                               mix_seed(base, salt_ctr++ * 0xBF58476D1CE4E5B9ULL));
       project_out_K(Q_out.col(j));
       need_reqr = true;
     }
@@ -2438,7 +2472,7 @@ inline void guarded_orth_against(MatrixXd& Z, const MatrixXd& K, Index k_filled,
     for (Index j = 0; j < max_orth; ++j) {
       if (std::abs(R_pol(j, j)) <= 1e-12) {
         fill_gaussian_splitmix64(Q_pol.col(j).data(), static_cast<std::size_t>(n),
-                                 base_salt ^ (salt_ctr++ * 0x94D049BB133111EBULL));
+                                 mix_seed(base, salt_ctr++ * 0x94D049BB133111EBULL));
         project_out_K(Q_pol.col(j));
         deg = true;
       }
@@ -2499,12 +2533,59 @@ inline MatrixXd build_condition_safe_u(MatrixXd& W_u, const VectorXd& S, Index m
   return U;
 }
 
-}  // namespace detail
+// Largest |entry| of a view, and f(A / s) on an owning copy. Only matrices whose squares are unsafe pay for it.
+template <typename IT, typename ValT>
+double op_peak(const CsrMatView<IT, ValT>& A) {
+  double peak = 0.0;
+  for (std::size_t p = 0; p < A.nnz; ++p) peak = std::max(peak, std::abs(static_cast<double>(A.data[p])));
+  return peak;
+}
+template <typename Scalar>
+double op_peak(const StridedDenseView<Scalar>& A) {
+  double peak = 0.0;
+  for (Index i = 0; i < A.m; ++i)
+    for (Index j = 0; j < A.n; ++j)
+      peak = std::max(peak, std::abs(static_cast<double>(A.data[i * A.row_stride + j * A.col_stride])));
+  return peak;
+}
+inline double op_peak(const MatrixXd& A) { return peak_abs(A); }
+inline double op_peak(const SpMat& A) {
+  double peak = 0.0;
+  for (Index j = 0; j < A.outerSize(); ++j)
+    for (SpMat::InnerIterator it(A, j); it; ++it) peak = std::max(peak, std::abs(it.value()));
+  return peak;
+}
 
+template <typename IT, typename ValT, class Fn>
+auto op_divided(const CsrMatView<IT, ValT>& A, double s, Fn&& f) {
+  std::vector<double> data(A.nnz);
+  for (std::size_t p = 0; p < A.nnz; ++p) data[p] = static_cast<double>(A.data[p]) / s;
+  return f(CsrMatView<IT, double>{A.m, A.n, A.indptr, A.indices, data.data(), A.nnz});
+}
+template <typename Scalar, class Fn>
+auto op_divided(const StridedDenseView<Scalar>& A, double s, Fn&& f) {
+  MatrixXd M(A.m, A.n);
+  for (Index j = 0; j < A.n; ++j)
+    for (Index i = 0; i < A.m; ++i)
+      M(i, j) = static_cast<double>(A.data[i * A.row_stride + j * A.col_stride]) / s;
+  return f(StridedDenseView<double>{M.data(), A.m, A.n, 1, A.m});
+}
+template <class Fn>
+auto op_divided(const MatrixXd& A, double s, Fn&& f) {
+  const MatrixXd M = A / s;
+  return f(M);
+}
+template <class Fn>
+auto op_divided(const SpMat& A, double s, Fn&& f) {
+  const SpMat M = A / s;
+  return f(M);
+}
+
+// block_krylov_svd below, for entries whose squares are safe. S = inf reports an overflow.
 template <class MatView>
-SvdResult block_krylov_svd(const MatView& A, const BlockKrylovOptions& opts,
-                           const Eigen::Ref<const MatrixXd>* seed_V = nullptr,
-                           const VectorXd* col_mean = nullptr) {
+SvdResult block_krylov_svd_unscaled(const MatView& A, const BlockKrylovOptions& opts,
+                                    const Eigen::Ref<const MatrixXd>* seed_V,
+                                    const VectorXd* col_mean) {
   const Index m = A.rows(), n = A.cols();
   if (m < 1 || n < 1) throw std::invalid_argument("block_krylov_svd: m and n must be >= 1");
   if (opts.rank < 1) throw std::invalid_argument("block_krylov_svd: rank must be >= 1");
@@ -2684,6 +2765,11 @@ SvdResult block_krylov_svd(const MatView& A, const BlockKrylovOptions& opts,
     });
   }
   MatrixXd R_acc = std::move(R_local[0]);
+  if (!R_acc.allFinite()) {
+    SvdResult overflowed;
+    overflowed.S = VectorXd::Constant(k_out, std::numeric_limits<double>::infinity());
+    return overflowed;
+  }
 
   VectorXd sv_r;
   MatrixXd u_r, v_r;
@@ -2723,6 +2809,29 @@ SvdResult block_krylov_svd(const MatView& A, const BlockKrylovOptions& opts,
     }
     res.U = detail::build_condition_safe_u(W_u, res.S, m, n, opts.seed);
   }
+  return res;
+}
+
+}  // namespace detail
+
+// Top singular triplets of A, or of A - 1 * col_mean^T, by Block Krylov / subspace iteration and TSQR.
+template <class MatView>
+SvdResult block_krylov_svd(const MatView& A, const BlockKrylovOptions& opts,
+                           const Eigen::Ref<const MatrixXd>* seed_V = nullptr,
+                           const VectorXd* col_mean = nullptr) {
+  SvdResult res = detail::block_krylov_svd_unscaled(A, opts, seed_V, col_mean);
+  // The solver squares entries of A. sigma_1 bounds the largest one, so it shows at no cost when
+  // squares may have overflowed or vanished; only then scan A and solve for A / s.
+  if (res.S(0) >= 1.0 / detail::kSafeScale && res.S(0) <= detail::kSafeScale) return res;
+  const double s = detail::safe_pow2_scale(
+      std::max(detail::op_peak(A), col_mean != nullptr ? detail::peak_abs(*col_mean) : 0.0));
+  if (s == 1.0) return res;
+  VectorXd mean;
+  if (col_mean != nullptr) mean = *col_mean / s;
+  res = detail::op_divided(A, s, [&](const auto& As) {
+    return detail::block_krylov_svd_unscaled(As, opts, seed_V, col_mean != nullptr ? &mean : nullptr);
+  });
+  res.S *= s;
   return res;
 }
 
@@ -2771,6 +2880,32 @@ MatrixXd op_sketch_apply(const HybridSketch& om, const StridedDenseView<Scalar>&
   return Yt.transpose();
 }
 
+inline MatrixXd gaussian_vector(Index n, std::uint64_t seed) {
+  MatrixXd x(n, 1);
+  fill_gaussian_splitmix64(x.data(), static_cast<std::size_t>(n), seed);
+  return x;
+}
+
+// Largest singular value of an operator by power iteration from x. ||M^T M x|| is at the square of
+// M's scale, which overflows or reads as 0 near 1e+-154, so each half step is normalized.
+template <class Mul, class MulT>
+double power_sigma(Mul&& mul, MulT&& mul_t, MatrixXd x, int iters) {
+  double sigma = 0.0;
+  double nx = x.col(0).stableNorm();
+  for (int i = 0; i < iters && nx > 0.0; ++i) {
+    x /= nx;
+    MatrixXd y = mul(x);
+    const double ny = y.col(0).stableNorm();
+    if (ny == 0.0) break;
+    y /= ny;
+    x = mul_t(y);
+    nx = x.col(0).stableNorm();
+    if (nx == 0.0) break;
+    sigma = std::sqrt(ny) * std::sqrt(nx);
+  }
+  return sigma;
+}
+
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
@@ -2802,61 +2937,58 @@ SvdResult rsvd(const MatT& A, const RsvdOptions& o = RsvdOptions()) {
 // Certified error: with probability >= 1 - 10^-r,
 //   ||A - Q Q^T A||_2 <= 10 sqrt(2/pi) * max_i ||(I - Q Q^T) A g_i||      (HMT eq. 4.3)
 // (rigorous but conservative on noisy data; see residual_spectral_estimate for a tight estimate)
+// `seed` is mixed first, so it may equal the seed that produced Q: probes inside range(Q) would
+// certify any error as ~0.
 template <class MatT>
 double residual_norm_estimate(const MatT& A, const MatrixXd& Q, int r = 10,
                               std::uint64_t seed = 7) {
-  if (A.rows() == 0 || A.cols() == 0 || r <= 0) return 0.0;
+  if (r < 1) throw std::invalid_argument("residual_norm_estimate: r must be >= 1");
+  if (A.rows() == 0 || A.cols() == 0) return 0.0;
   MatrixXd G(A.cols(), r);
-  detail::fill_gaussian_splitmix64(G.data(), static_cast<std::size_t>(G.size()), seed);
+  detail::fill_gaussian_splitmix64(G.data(), static_cast<std::size_t>(G.size()),
+                                   detail::mix_seed(seed, detail::kCertificateSalt));
   MatrixXd AG = detail::op_matmul(A, G);
   if (Q.cols() > 0) {
     MatrixXd T = Q.transpose() * AG;
     AG.noalias() -= Q * T;
   }
   constexpr double kSqrt2OverPi = 0.7978845608028654;
-  return 10.0 * kSqrt2OverPi * AG.colwise().norm().maxCoeff();
+  return 10.0 * kSqrt2OverPi * AG.colwise().stableNorm().maxCoeff();
 }
 
 // Right-space certified error ||A (I - V V^T)||_2 when compute_u == false.
 template <class MatT>
 double residual_norm_estimate_right(const MatT& A, const MatrixXd& V, int r = 10,
                                     std::uint64_t seed = 7) {
-  if (A.rows() == 0 || A.cols() == 0 || r <= 0) return 0.0;
+  if (r < 1) throw std::invalid_argument("residual_norm_estimate: r must be >= 1");
+  if (A.rows() == 0 || A.cols() == 0) return 0.0;
   MatrixXd G(A.cols(), r);
-  detail::fill_gaussian_splitmix64(G.data(), static_cast<std::size_t>(G.size()), seed);
+  detail::fill_gaussian_splitmix64(G.data(), static_cast<std::size_t>(G.size()),
+                                   detail::mix_seed(seed, detail::kCertificateSalt));
   if (V.cols() > 0) {
     MatrixXd T = V.transpose() * G;
     G.noalias() -= V * T;
   }
   MatrixXd AG = detail::op_matmul(A, G);
   constexpr double kSqrt2OverPi = 0.7978845608028654;
-  return 10.0 * kSqrt2OverPi * AG.colwise().norm().maxCoeff();
+  return 10.0 * kSqrt2OverPi * AG.colwise().stableNorm().maxCoeff();
 }
 
 // Power-iteration estimate of ||(I - QQ^T) A||_2. Tight in practice, converges from below,
-// carries no guarantee.
+// carries no guarantee. As above, `seed` may equal the seed that produced Q.
 template <class MatT>
 double residual_spectral_estimate(const MatT& A, const MatrixXd& Q, int iters = 20,
                                   std::uint64_t seed = 11) {
-  if (A.rows() == 0 || A.cols() == 0 || iters <= 0) return 0.0;
-  MatrixXd x(A.cols(), 1);
-  detail::fill_gaussian_splitmix64(x.data(), static_cast<std::size_t>(x.size()), seed);
-  const double xn = x.norm();
-  if (xn == 0.0) return 0.0;
-  x /= xn;
-  double sigma = 0.0;
-  for (int i = 0; i < iters; ++i) {
-    MatrixXd y = detail::op_matmul(A, x);
-    if (Q.cols() > 0) {
-      y.noalias() -= Q * (Q.transpose() * y);
-    }
-    MatrixXd z = detail::op_rmatmul(A, y);
-    const double nz = z.norm();
-    if (nz == 0.0) return 0.0;
-    sigma = std::sqrt(nz);
-    x = z / nz;
-  }
-  return sigma;
+  if (iters < 1) throw std::invalid_argument("residual_spectral_estimate: iters must be >= 1");
+  if (A.rows() == 0 || A.cols() == 0) return 0.0;
+  return detail::power_sigma(
+      [&](const MatrixXd& v) {
+        MatrixXd y = detail::op_matmul(A, v);
+        if (Q.cols() > 0) y.noalias() -= Q * (Q.transpose() * y);
+        return y;
+      },
+      [&](const MatrixXd& v) { return detail::op_rmatmul(A, v); },
+      detail::gaussian_vector(A.cols(), detail::mix_seed(seed, detail::kSpectralSalt)), iters);
 }
 
 // Power-iteration estimate of ||A (I - V V^T)||_2 when compute_u == false.
@@ -2865,7 +2997,8 @@ template <class MatT>
 double residual_spectral_estimate_right(const MatT& A, const MatrixXd& V, int iters = 20,
                                         std::uint64_t seed = 11,
                                         const VectorXd* col_mean = nullptr) {
-  if (A.rows() == 0 || A.cols() == 0 || iters <= 0) return 0.0;
+  if (iters < 1) throw std::invalid_argument("residual_spectral_estimate: iters must be >= 1");
+  if (A.rows() == 0 || A.cols() == 0) return 0.0;
   if (V.cols() > 0 && V.rows() != A.cols())
     throw std::invalid_argument("residual_spectral_estimate_right: V rows must equal A.cols()");
   if (col_mean != nullptr) {
@@ -2874,53 +3007,47 @@ double residual_spectral_estimate_right(const MatT& A, const MatrixXd& V, int it
     if (!col_mean->allFinite())
       throw std::invalid_argument("residual_spectral_estimate_right: col_mean must be finite");
   }
-  MatrixXd x(A.cols(), 1);
-  detail::fill_gaussian_splitmix64(x.data(), static_cast<std::size_t>(x.size()), seed);
-  if (V.cols() > 0) {
-    for (int p = 0; p < 2; ++p) x.noalias() -= V * (V.transpose() * x);
+  auto project_out_V = [&](MatrixXd v) {
+    if (V.cols() > 0)
+      for (int p = 0; p < 2; ++p) v.noalias() -= V * (V.transpose() * v);
+    return v;
+  };
+  MatrixXd x = project_out_V(
+      detail::gaussian_vector(A.cols(), detail::mix_seed(seed, detail::kSpectralSalt)));
+  if (col_mean == nullptr) {
+    return detail::power_sigma(
+        [&](const MatrixXd& v) { return detail::op_matmul(A, v); },
+        [&](const MatrixXd& v) { return project_out_V(detail::op_rmatmul(A, v)); }, std::move(x), iters);
   }
-  const double xn = x.norm();
-  if (xn == 0.0) return 0.0;
-  x /= xn;
+  // Centered products only exist fused, (A - 1*mu^T)^T (A - 1*mu^T) x, to avoid cancellation. That is
+  // at the square of A's scale, so work on A / s when squares are unsafe.
+  const double s = detail::safe_pow2_scale(std::max(detail::op_peak(A), detail::peak_abs(*col_mean)));
+  if (s != 1.0) {
+    const VectorXd mean = *col_mean / s;
+    return s * detail::op_divided(A, s, [&](const auto& As) {
+      return residual_spectral_estimate_right(As, V, iters, seed, &mean);
+    });
+  }
   double sigma = 0.0;
+  double nx = x.norm();
   MatrixXd z(A.cols(), 1);
-  for (int i = 0; i < iters; ++i) {
-    if (col_mean != nullptr) {
-      // Uses non-cancelling fused (A - 1*mu^T)^T (A - 1*mu^T) x.
-      detail::op_fused_ata(A, x, z, nullptr, col_mean);
-    } else {
-      MatrixXd y = detail::op_matmul(A, x);
-      z = detail::op_rmatmul(A, y);
-    }
-    if (V.cols() > 0) {
-      for (int p = 0; p < 2; ++p) z.noalias() -= V * (V.transpose() * z);
-    }
-    const double nz = z.norm();
-    if (nz == 0.0) return 0.0;
-    sigma = std::sqrt(nz);
-    x = z / nz;
+  for (int i = 0; i < iters && nx > 0.0; ++i) {
+    x /= nx;
+    detail::op_fused_ata(A, x, z, nullptr, col_mean);
+    x = project_out_V(z);
+    nx = x.norm();
+    if (nx > 0.0) sigma = std::sqrt(nx);
   }
   return sigma;
 }
 
 template <class MatT>
 double spectral_norm_estimate(const MatT& A, int iters = 12, std::uint64_t seed = 3) {
-  if (A.rows() == 0 || A.cols() == 0 || iters <= 0) return 0.0;
-  MatrixXd x(A.cols(), 1);
-  detail::fill_gaussian_splitmix64(x.data(), static_cast<std::size_t>(x.size()), seed);
-  const double xn = x.norm();
-  if (xn == 0.0) return 0.0;
-  x /= xn;
-  double sigma = 0.0;
-  for (int i = 0; i < iters; ++i) {
-    MatrixXd y = detail::op_matmul(A, x);
-    MatrixXd z = detail::op_rmatmul(A, y);
-    const double nz = z.norm();
-    if (nz == 0.0) return 0.0;
-    sigma = std::sqrt(nz);
-    x = z / nz;
-  }
-  return sigma;
+  if (iters < 1) throw std::invalid_argument("spectral_norm_estimate: iters must be >= 1");
+  if (A.rows() == 0 || A.cols() == 0) return 0.0;
+  return detail::power_sigma([&](const MatrixXd& v) { return detail::op_matmul(A, v); },
+                             [&](const MatrixXd& v) { return detail::op_rmatmul(A, v); },
+                             detail::gaussian_vector(A.cols(), seed), iters);
 }
 
 // Doubles the rank until the residual estimate <= rel_tol * ||A||_2 (or rigorous bound if requested).
@@ -2934,7 +3061,8 @@ SvdResult adaptive_rsvd(const MatT& A, double rel_tol, Index max_rank,
   for (;;) {
     o.rank = std::min(k, kmax);
     SvdResult r = rsvd(A, o);
-    const double e = rigorous ? residual_norm_estimate(A, r.U) : residual_spectral_estimate(A, r.U);
+    const double e = rigorous ? residual_norm_estimate(A, r.U, 10, o.seed)
+                              : residual_spectral_estimate(A, r.U, 20, o.seed);
     if (e <= target || o.rank >= kmax) {
       if (residual_est) *residual_est = e;
       return r;
@@ -3685,6 +3813,8 @@ void streaming_update_dense_block(const Op& om, const Op& psi,
 // ---- Shared Eigen::Map merge / serialize / finalize helpers ----------------
 inline void streaming_merge(Eigen::Map<MatrixXd> Yt_dst, Eigen::Map<MatrixXd> W_dst,
                             Eigen::Map<const MatrixXd> Yt_src, Eigen::Map<const MatrixXd> W_src) {
+  if (!(Yt_dst + Yt_src).allFinite() || !(W_dst + W_src).allFinite())
+    throw std::invalid_argument("merge: the merged sketch would not be finite");
   Yt_dst += Yt_src;
   W_dst += W_src;
 }
@@ -3701,6 +3831,9 @@ inline BlobHeaderV2 streaming_merge_from_buffer(const BlobHeaderV2& expected,
     throw std::invalid_argument(std::string("incompatible sketches: parameter '") + bad + "' differs");
   const std::size_t ny = static_cast<std::size_t>(Yt_dst.size());
   const std::size_t nw = static_cast<std::size_t>(W_dst.size());
+  if (!finite_from_bytes(buf + hdr_bytes, ny, Yt_dst.data()) ||
+      !finite_from_bytes(buf + hdr_bytes + ny * 8, nw, W_dst.data()))
+    throw std::invalid_argument("merge: the merged sketch would not be finite");
   add_from_bytes(Yt_dst.data(), buf + hdr_bytes, ny);
   add_from_bytes(W_dst.data(), buf + hdr_bytes + ny * 8, nw);
   return h;
@@ -3752,6 +3885,8 @@ SvdResult streaming_finalize(const PsiOp& psi, Eigen::Map<const MatrixXd> Yt,
                              double rcond = -1.0, SketchDiagnostics* diag = nullptr) {
   if (k < 1) throw std::invalid_argument("finalize: k must be >= 1");
   if (!std::isfinite(rcond)) throw std::invalid_argument("finalize: rcond must be finite");
+  if (!Yt.allFinite() || !W.allFinite())
+    throw std::invalid_argument("finalize: sketch state is not finite");
   const Index l = Yt.rows(), s = W.rows(), n = W.cols();
   k = std::min<Index>(k, std::min(rank, l));
   MatrixXd Q = orth(MatrixXd(Yt.transpose()));              // m x l (CholQR2 w/ HouseholderQR fallback)
@@ -3779,7 +3914,7 @@ SvdResult streaming_finalize(const PsiOp& psi, Eigen::Map<const MatrixXd> Yt,
   }
   if (diag != nullptr) {
     MatrixXd res_mat = PQ * X - W;
-    diag->residual_frob = res_mat.norm();
+    diag->residual_frob = res_mat.colwise().stableNorm().stableNorm();
     diag->cond_psi_q = (eff_rank < l || smax <= 0.0 || sv(l - 1) <= cutoff)
                            ? std::numeric_limits<double>::infinity()
                            : (smax / sv(l - 1));
@@ -4099,16 +4234,23 @@ class StreamingLowRank {
 
   // Auto-detects BOTH 88-byte HSK1 (read-only backward compatibility) and 96-byte HSK2.
   static StreamingLowRank deserialize_from_buffer(const std::uint8_t* buf, std::size_t size) {
+    return deserialize_from_buffer(buf, size, [](const BlobInfo& h) {
+      return (h.family == SketchFamily::CountSketchSRHT)
+                 ? StreamingLowRank(static_cast<Index>(h.m), static_cast<Index>(h.n),
+                                    static_cast<Index>(h.rank), static_cast<Index>(h.oversample),
+                                    h.core_factor, h.c_factor, h.seed)
+                 : StreamingLowRank::make_sparse_stack(
+                       static_cast<Index>(h.m), static_cast<Index>(h.n),
+                       static_cast<Index>(h.rank), static_cast<Index>(h.oversample),
+                       h.core_factor, h.zeta_omega, h.zeta_psi, h.seed);
+    });
+  }
+
+  // As above, but make(info) builds the empty sketch, so a host can share cached operators.
+  template <class Make>
+  static StreamingLowRank deserialize_from_buffer(const std::uint8_t* buf, std::size_t size, Make&& make) {
     const BlobInfo h = detail::read_header_any(buf, size);
-    StreamingLowRank sk =
-        (h.family == SketchFamily::CountSketchSRHT)
-            ? StreamingLowRank(static_cast<Index>(h.m), static_cast<Index>(h.n),
-                               static_cast<Index>(h.rank), static_cast<Index>(h.oversample),
-                               h.core_factor, h.c_factor, h.seed)
-            : StreamingLowRank::make_sparse_stack(
-                  static_cast<Index>(h.m), static_cast<Index>(h.n),
-                  static_cast<Index>(h.rank), static_cast<Index>(h.oversample),
-                  h.core_factor, h.zeta_omega, h.zeta_psi, h.seed);
+    StreamingLowRank sk = make(h);
     const std::size_t hdr_bytes = h.header_bytes();
     const std::size_t ny = static_cast<std::size_t>(sk.Yt_.size());
     const std::size_t nw = static_cast<std::size_t>(sk.W_.size());
@@ -4117,6 +4259,8 @@ class StreamingLowRank {
     detail::copy_from_bytes_and_checksum(sk.W_.data(), buf + hdr_bytes + ny * 8, nw, cs);
     if (cs.digest() != h.checksum)
       throw std::runtime_error("hsk blob: corrupt (checksum mismatch)");
+    if (!sk.Yt_.allFinite() || !sk.W_.allFinite())
+      throw std::invalid_argument("hsk blob: sketch state is not finite");
     return sk;
   }
 

@@ -16,10 +16,11 @@
 //      warp-rounded tpb in CSR kernels, and atomic CSR pre-validation before
 //      pinned memory allocation.
 //    - Stream-safe serialize_hsk1(stream) & small_svd_f64, plus atomic GPU COO
-//      pre-validation kernel (kernel_validate_coo_f64, 64-bit safe) on
-//      GpuStreamingSketch::update_coo and sparsestack_update_coo.
+//      pre-validation kernel (kernel_validate_coo, 64-bit safe) on
+//      GpuStreamingSketch::update_coo.
 //    - Scale-invariant rz_init guards in nystrom_pcg_solve + multi-RHS
-//      nystrom_pcg_solve_batched with per-column convergence masking.
+//      nystrom_pcg_solve_batched with per-column convergence masking and
+//      restarts from the true residual, which is also what it reports.
 // =============================================================================
 //  Build:
 //    nvcc -std=c++17 -O3 -arch=sm_75 your_driver.cu -o app -lcublas -lcusolver
@@ -650,29 +651,68 @@ struct SketchDiagnostics {
 // =============================================================================
 namespace detail {
 
+// The Box-Muller pair (idx, idx + 1), idx even. Word-for-word mirror of
+// hsk::detail::fill_gaussian_splitmix64 (native/hybrid_sketch.hpp):
+//   s0 = splitmix64(seed ^ (idx * golden)), s1 = splitmix64(seed ^ ((idx + 1) * golden)),
+//   u1 = max(1e-300, (s0 >> 11) * 2^-53), u2 = (s1 >> 11) * 2^-53.
+__device__ inline void gaussian_pair_f64(std::uint64_t seed, std::size_t idx, double& a, double& b) {
+    constexpr double kInv2p53 = 1.0 / 9007199254740992.0;
+    constexpr std::uint64_t kGolden = 0x9E3779B97F4A7C15ULL;
+    const std::uint64_t r1 = hsk1::splitmix64(seed ^ (static_cast<std::uint64_t>(idx) * kGolden));
+    const std::uint64_t r2 = hsk1::splitmix64(seed ^ (static_cast<std::uint64_t>(idx + 1) * kGolden));
+    const double u1 = fmax(1e-300, static_cast<double>(r1 >> 11) * kInv2p53);
+    const double u2 = static_cast<double>(r2 >> 11) * kInv2p53;
+    const double mag = sqrt(-2.0 * log(u1));
+    const double ang = 6.28318530717958647692 * u2;
+    a = mag * cos(ang);
+    b = mag * sin(ang);
+}
+
 template <typename T>
 __global__ void kernel_fill_gaussian_f64(T* __restrict__ A,
                                          std::size_t total,
                                          std::uint64_t seed) {
     const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-    constexpr double kInv2p53 = 1.0 / 9007199254740992.0;
-
-    // Word-for-word mirror of hsk::detail::fill_gaussian_splitmix64 (native/hybrid_sketch.hpp):
-    //   s0 = splitmix64(seed ^ (2i * golden)), s1 = splitmix64(seed ^ ((2i+1) * golden)),
-    //   u1 = max(1e-300, (s0 >> 11) * 2^-53), u2 = (s1 >> 11) * 2^-53.
-    constexpr std::uint64_t kGolden = 0x9E3779B97F4A7C15ULL;
     for (std::size_t pair = tid; pair * 2 < total; pair += stride) {
         const std::size_t idx = pair * 2;
-        const std::uint64_t r1 = hsk1::splitmix64(seed ^ (static_cast<std::uint64_t>(idx) * kGolden));
-        const std::uint64_t r2 = hsk1::splitmix64(seed ^ (static_cast<std::uint64_t>(idx + 1) * kGolden));
-        const double u1 = fmax(1e-300, static_cast<double>(r1 >> 11) * kInv2p53);
-        const double u2 = static_cast<double>(r2 >> 11) * kInv2p53;
-        const double mag = sqrt(-2.0 * log(u1));
-        const double ang = 6.28318530717958647692 * u2;
-        A[idx] = mag * cos(ang);
-        if (idx + 1 < total) A[idx + 1] = mag * sin(ang);
+        double a, b;
+        gaussian_pair_f64(seed, idx, a, b);
+        A[idx] = static_cast<T>(a);
+        if (idx + 1 < total) A[idx + 1] = static_cast<T>(b);
     }
+}
+
+inline unsigned int kernel_grid(std::size_t count) {
+    const std::size_t blocks = count / 256 + (count % 256 != 0);
+    return static_cast<unsigned int>(std::max<std::size_t>(1, std::min<std::size_t>(blocks, 65535)));
+}
+
+// Sets *bad when data[i], or data[i] + plus[i] if plus is given, is not finite.
+template <typename T>
+__global__ void kernel_flag_nonfinite(const T* data, const T* plus, std::size_t count, int* bad) {
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += stride) {
+        if (!isfinite(plus ? data[i] + plus[i] : data[i])) {
+            atomicExch(bad, 1);
+            return;
+        }
+    }
+}
+
+// Throws unless every entry of data, or of data + plus if plus is given, is finite.
+template <typename T>
+inline void require_finite(const T* data, const T* plus, std::size_t count, const char* message,
+                           cudaStream_t stream) {
+    DeviceBuf<int> bad(1);
+    bad.zero(stream);
+    kernel_flag_nonfinite<T><<<kernel_grid(count), 256, 0, stream>>>(data, plus, count, bad.get());
+    HSK_CUDA_CHECK(cudaGetLastError());
+    int flag = 0;
+    HSK_CUDA_CHECK(cudaMemcpyAsync(&flag, bad.get(), sizeof(flag), cudaMemcpyDeviceToHost, stream));
+    HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (flag) throw std::invalid_argument(message);
 }
 
 // 64-bit-safe device sum-of-squares accumulator (no 32-bit int overflow, zero host sync)
@@ -904,30 +944,27 @@ __global__ void kernel_col_norms_f64(const double* __restrict__ A,
     }
 }
 
-// Replace masked columns (mask[col] != 0) of col-major [rows x cols] matrix M with fresh Gaussian entries.
+// Refills every column with ctr[col] != 0 of col-major [rows x cols] matrix M with Gaussian entries.
+// Seeds as in guarded_orth_against (native/hybrid_sketch.hpp): `base` is already mixed, and the
+// second mix keeps an XOR of the same constants from cancelling to the user's seed.
 __global__ void kernel_replace_cols_gaussian_f64(double* __restrict__ M,
                                                  int rows, int cols,
-                                                 const int* __restrict__ mask,
-                                                 std::uint64_t seed) {
-    constexpr double kInv2p53 = 1.0 / 9007199254740992.0;
+                                                 const int* __restrict__ ctr,
+                                                 std::uint64_t base, std::uint64_t salt) {
+    const std::size_t len = static_cast<std::size_t>(rows);
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
     for (int col = blockIdx.y; col < cols; col += gridDim.y) {
-        if (mask[col] == 0) continue;
-        double* col_ptr = M + static_cast<std::size_t>(col) * rows;
-        const std::uint64_t col_seed =
-            seed ^ (static_cast<std::uint64_t>(col + 1) * 0x9E3779B97F4A7C15ULL);
-        for (int pair = blockIdx.x * blockDim.x + threadIdx.x; pair * 2 < rows;
-             pair += gridDim.x * blockDim.x) {
-            const int idx = pair * 2;
-            const std::uint64_t r1 = hsk1::splitmix64(
-                col_seed ^ (static_cast<std::uint64_t>(idx + 1) * 0x9E3779B97F4A7C15ULL));
-            const std::uint64_t r2 = hsk1::splitmix64(
-                col_seed ^ (static_cast<std::uint64_t>(idx + 2) * 0xBF58476D1CE4E5B9ULL));
-            const double u1 = (static_cast<double>(r1 >> 11) + 0.5) * kInv2p53;
-            const double u2 = (static_cast<double>(r2 >> 11) + 0.5) * kInv2p53;
-            const double mag = sqrt(-2.0 * log(u1));
-            const double ang = 6.28318530717958647692 * u2;
-            col_ptr[idx] = mag * cos(ang);
-            if (idx + 1 < rows) col_ptr[idx + 1] = mag * sin(ang);
+        if (ctr[col] == 0) continue;
+        double* col_ptr = M + static_cast<std::size_t>(col) * len;
+        const std::uint64_t seed =
+            hsk1::splitmix64(base ^ (static_cast<std::uint64_t>(ctr[col]) * salt));
+        for (std::size_t pair = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             pair * 2 < len; pair += stride) {
+            const std::size_t idx = pair * 2;
+            double a, b;
+            gaussian_pair_f64(seed, idx, a, b);
+            col_ptr[idx] = a;
+            if (idx + 1 < len) col_ptr[idx + 1] = b;
         }
     }
 }
@@ -1042,13 +1079,6 @@ inline void validate_coo(const IT* d_rows, const IT* d_cols, const ValT* d_vals,
     throw_on_bad_flags(d_bad.get(), stream,
                        "update_coo: index outside [0, m) x [0, n)",
                        "update_coo: non-finite value");
-}
-
-inline void validate_coo_f64(const std::int64_t* d_rows, const std::int64_t* d_cols,
-                             const double* d_vals, std::size_t nnz,
-                             std::int64_t m, std::int64_t n,
-                             cudaStream_t stream = 0) {
-    validate_coo<std::int64_t, double>(d_rows, d_cols, d_vals, nnz, m, n, 1.0, stream);
 }
 
 __global__ void kernel_scale_cols_inv_f64(double* __restrict__ M, int mr, int k,
@@ -2119,21 +2149,20 @@ public:
         if (const char* bad = hsk2::first_param_mismatch(header_v2(0), o.header_v2(0))) {
             throw std::invalid_argument(std::string("incompatible sketches: parameter '") + bad + "' differs");
         }
-        add_device(o.d_Yt_.get(), d_Yt_.get(), d_Yt_.size(), stream);
-        add_device(o.d_W_.get(), d_W_.get(), d_W_.size(), stream);
-        HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        add_checked(o.d_Yt_.get(), o.d_W_.get(), stream);
     }
 
     // Adds an HSK1 or HSK2 host blob. Structure, params, and checksum are verified first.
     void merge_bytes(const std::uint8_t* buf, std::size_t size, cudaStream_t stream = 0) {
         const hsk2::BlobHeader h = verify_any(buf, size);
-        DeviceBuf<double> d_tmp(std::max(d_Yt_.size(), d_W_.size()));
         const std::size_t header_bytes = h.family == hsk2::SketchFamily::CountSketchSRHT &&
             hsk1::load_pod<std::uint32_t>(buf, 0) == hsk1::kMagic
             ? hsk1::kHeaderBytes : hsk2::kHeaderBytes;
-        upload_add(buf + header_bytes, d_Yt_, d_tmp, stream);
-        upload_add(buf + header_bytes + d_Yt_.size() * 8, d_W_, d_tmp, stream);
-        HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        // Both halves are uploaded before either is added, so a rejected merge changes nothing.
+        DeviceBuf<double> d_tmp(hsk2::payload_doubles(h));
+        HSK_CUDA_CHECK(cudaMemcpyAsync(d_tmp.get(), buf + header_bytes, d_tmp.size() * 8,
+                                       cudaMemcpyHostToDevice, stream));
+        add_checked(d_tmp.get(), d_tmp.get() + d_Yt_.size(), stream);
     }
 
     // Replaces state with an HSK1 or HSK2 host blob (params and checksum checked first).
@@ -2142,6 +2171,7 @@ public:
         const std::size_t header_bytes = h.family == hsk2::SketchFamily::CountSketchSRHT &&
             hsk1::load_pod<std::uint32_t>(buf, 0) == hsk1::kMagic
             ? hsk1::kHeaderBytes : hsk2::kHeaderBytes;
+        require_finite_payload(buf + header_bytes, hsk2::payload_doubles(h));
         HSK_CUDA_CHECK(cudaMemcpyAsync(d_Yt_.get(), buf + header_bytes, d_Yt_.size() * 8,
                                        cudaMemcpyHostToDevice, stream));
         HSK_CUDA_CHECK(cudaMemcpyAsync(d_W_.get(), buf + header_bytes + d_Yt_.size() * 8,
@@ -2177,6 +2207,7 @@ public:
         hsk1::Checksum checksum;
         checksum.bytes(buf + h.header_bytes(), hsk2::payload_doubles(h));
         if (checksum.digest() != h.checksum) throw std::runtime_error("hsk blob corrupt (checksum mismatch)");
+        require_finite_payload(buf + h.header_bytes(), hsk2::payload_doubles(h));
         GpuStreamingSketch sk(checked_i32(h.m), checked_i32(h.n), checked_i32(h.rank),
                               checked_i32(h.oversample), h.core_factor, h.c_factor, h.seed,
                               h.family, h.zeta_omega, h.zeta_psi);
@@ -2226,6 +2257,7 @@ public:
         if (cs.digest() != h.checksum) {
             throw std::runtime_error("hsk1 blob corrupt (checksum mismatch)");
         }
+        require_finite_payload(buf + hsk1::kHeaderBytes, hsk1::payload_doubles(h));
         GpuStreamingSketch sk(static_cast<int>(h.m), static_cast<int>(h.n),
                               static_cast<int>(h.rank), static_cast<int>(h.oversample),
                               h.core_factor, h.c_factor, h.seed);
@@ -2247,6 +2279,9 @@ public:
         if (!std::isfinite(rcond)) {
             throw std::invalid_argument("GpuStreamingSketch::finalize: rcond must be finite");
         }
+        for (const DeviceBuf<double>* part : {&d_Yt_, &d_W_})
+            detail::require_finite<double>(part->get(), nullptr, part->size(),
+                                           "finalize: sketch state is not finite", stream);
         k = std::min(k, std::min(rank_, l_));
         detail::ScopedContext H(ctx);
         HSK_CUBLAS_CHECK(cublasSetStream(H.blas(), stream));
@@ -2440,14 +2475,20 @@ private:
         HSK_CUDA_CHECK(cudaGetLastError());
     }
 
-    // Uploads possibly-unaligned host bytes (memcpy is byte-wise, so alignment is irrelevant) and adds.
-    static void upload_add(const std::uint8_t* src, DeviceBuf<double>& dst, DeviceBuf<double>& tmp,
-                           cudaStream_t stream) {
-        const std::size_t count = dst.size();
-        if (count == 0) return;
-        HSK_CUDA_CHECK(cudaMemcpyAsync(tmp.get(), src, count * 8, cudaMemcpyHostToDevice, stream));
-        add_device(tmp.get(), dst.get(), count, stream);
-        HSK_CUDA_CHECK(cudaStreamSynchronize(stream));  // tmp is reused by the next call
+    // Adds another sketch's state, or changes nothing if the sum would not be finite.
+    void add_checked(const double* d_yt, const double* d_w, cudaStream_t stream) {
+        const char* message = "merge: the merged sketch would not be finite";
+        detail::require_finite<double>(d_Yt_.get(), d_yt, d_Yt_.size(), message, stream);
+        detail::require_finite<double>(d_W_.get(), d_w, d_W_.size(), message, stream);
+        add_device(d_yt, d_Yt_.get(), d_Yt_.size(), stream);
+        add_device(d_w, d_W_.get(), d_W_.size(), stream);
+        HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    static void require_finite_payload(const std::uint8_t* payload, std::size_t ndoubles) {
+        for (std::size_t i = 0; i < ndoubles; ++i)
+            if (!std::isfinite(hsk1::load_pod<double>(payload, i * 8)))
+                throw std::invalid_argument("hsk blob: sketch state is not finite");
     }
 
     Hsk1DeviceSide om_side() const {
@@ -2469,115 +2510,6 @@ private:
     GpuHybridSketch om_, psi_;
     DeviceBuf<double> d_Yt_, d_W_;
 };
-
-// Track 4 Preview: Pure SparseStack (HSK2) FP64 Turnstile Kernel
-// Guarded for 1 <= zeta <= l (prevents OOB write into y_col[l] when zeta > l).
-__global__ void kernel_sparsestack_coo_f64(
-        const std::int64_t* __restrict__ rows,
-        const std::int64_t* __restrict__ cols,
-        const double*       __restrict__ vals,
-        std::size_t nnz, double global_scale,
-        int l, int zeta, std::uint64_t seed,
-        double* __restrict__ d_Yt) {
-    if (zeta < 1 || zeta > l) return;
-
-    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-    const int q = l / zeta;
-    const int rem = l % zeta;
-    const double inv_sqrt_z = 1.0 / sqrt(static_cast<double>(zeta));
-
-    for (std::size_t e = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         e < nnz; e += stride) {
-        const std::int64_t i = rows[e];
-        const std::int64_t j = cols[e];
-        const double v = vals[e] * global_scale * inv_sqrt_z;
-        double* y_col = d_Yt + static_cast<std::size_t>(i) * l;
-
-        int offset = 0;
-        std::uint64_t word = 0;
-        for (int z = 0; z < zeta; ++z) {
-            if ((z & 1) == 0) {
-                word = hsk1::splitmix64(
-                    seed ^ (static_cast<std::uint64_t>(j) * 0x9E3779B97F4A7C15ULL) ^
-                    (static_cast<std::uint64_t>(z) * 0xBF58476D1CE4E5B9ULL));
-            } else {
-                word >>= 32;
-            }
-            const int bsize = q + (z < rem ? 1 : 0);
-            const std::uint32_t h32 = static_cast<std::uint32_t>(word & 0x7FFFFFFFu);
-            const int bkt = static_cast<int>((static_cast<std::uint64_t>(h32) * bsize) >> 31);
-            const double sg = (word & 0x80000000u) ? -1.0 : 1.0;
-            atomicAdd(&y_col[offset + bkt], sg * v);
-            offset += bsize;
-        }
-    }
-}
-
-inline void sparsestack_update_coo(const std::int64_t* d_rows,
-                                   const std::int64_t* d_cols,
-                                   const double* d_vals,
-                                   std::size_t nnz, double global_scale,
-                                   int m, int n,
-                                   int l, int zeta, std::uint64_t seed,
-                                   double* d_Yt, cudaStream_t stream = 0,
-                                   bool validate = true) {
-    if (m < 1 || n < 1) {
-        throw std::invalid_argument("sparsestack_update_coo: m and n must be >= 1");
-    }
-    if (zeta < 1 || zeta > l) {
-        throw std::invalid_argument(
-            "sparsestack_update_coo: requires 1 <= zeta <= l (got zeta=" +
-            std::to_string(zeta) + ", l=" + std::to_string(l) + ")");
-    }
-    if (!std::isfinite(global_scale)) {
-        throw std::invalid_argument("sparsestack_update_coo: global_scale must be finite");
-    }
-    if (nnz == 0) return;
-    if (!d_rows || !d_cols || !d_vals || !d_Yt) {
-        throw std::invalid_argument("sparsestack_update_coo: null device pointer");
-    }
-    if (validate) {
-        detail::validate_coo_f64(d_rows, d_cols, d_vals, nnz, m, n, stream);
-    }
-    const unsigned int blocks = static_cast<unsigned int>(
-        std::min<std::size_t>((nnz + 255) / 256, 65535u));
-    kernel_sparsestack_coo_f64<<<std::max(1u, blocks), 256, 0, stream>>>(
-        d_rows, d_cols, d_vals, nnz, global_scale, l, zeta, seed, d_Yt);
-    HSK_CUDA_CHECK(cudaGetLastError());
-}
-
-// Overload without explicit (m, n): validates non-negativity and finiteness.
-inline void sparsestack_update_coo(const std::int64_t* d_rows,
-                                   const std::int64_t* d_cols,
-                                   const double* d_vals,
-                                   std::size_t nnz, double global_scale,
-                                   int l, int zeta, std::uint64_t seed,
-                                   double* d_Yt, cudaStream_t stream = 0,
-                                   bool validate = true) {
-    if (zeta < 1 || zeta > l) {
-        throw std::invalid_argument(
-            "sparsestack_update_coo: requires 1 <= zeta <= l (got zeta=" +
-            std::to_string(zeta) + ", l=" + std::to_string(l) + ")");
-    }
-    if (!std::isfinite(global_scale)) {
-        throw std::invalid_argument("sparsestack_update_coo: global_scale must be finite");
-    }
-    if (nnz == 0) return;
-    if (!d_rows || !d_cols || !d_vals || !d_Yt) {
-        throw std::invalid_argument("sparsestack_update_coo: null device pointer");
-    }
-    if (validate) {
-        detail::validate_coo_f64(
-            d_rows, d_cols, d_vals, nnz,
-            std::numeric_limits<std::int64_t>::max(),
-            std::numeric_limits<std::int64_t>::max(), stream);
-    }
-    const unsigned int blocks = static_cast<unsigned int>(
-        std::min<std::size_t>((nnz + 255) / 256, 65535u));
-    kernel_sparsestack_coo_f64<<<std::max(1u, blocks), 256, 0, stream>>>(
-        d_rows, d_cols, d_vals, nnz, global_scale, l, zeta, seed, d_Yt);
-    HSK_CUDA_CHECK(cudaGetLastError());
-}
 
 // =============================================================================
 //  SECTION 4: Track 3.1 — Out-of-Core Pipelined FP64 Fused Block Krylov SVD
@@ -3015,6 +2947,24 @@ inline SvdResultGpu block_krylov_tsqr_core(int m, int n, int max_tile_rows, int 
         }
     };
 
+    // Refills the columns of d_mat whose norm is <= tol with new directions orthogonal to d_K.
+    int refills = 0;  // counts over one step, so no two refilled columns share a stream
+    auto refill_dropped = [&](double* d_mat, const std::vector<double>& norms, double tol,
+                              std::uint64_t base, std::uint64_t salt) {
+        const int before = refills;
+        for (int j = 0; j < l; ++j) h_mask[j] = std::abs(norms[j]) <= tol ? ++refills : 0;
+        if (refills == before) return false;
+        HSK_CUDA_CHECK(cudaMemcpyAsync(d_mask.get(), h_mask.data(),
+                                       sizeof(int) * l, cudaMemcpyHostToDevice, stream));
+        const unsigned int gx = kernel_grid(static_cast<std::size_t>(n) / 2 + n % 2);
+        const unsigned int gy = static_cast<unsigned int>(std::min(l, 65535));
+        kernel_replace_cols_gaussian_f64<<<dim3(gx, gy), 256, 0, stream>>>(
+            d_mat, n, l, d_mask.get(), base, salt);
+        HSK_CUDA_CHECK(cudaGetLastError());
+        reorth_against_K(d_mat);
+        return true;
+    };
+
     for (int step = 0; step < q; ++step) {
         double pass_frob_sq = 0.0;
         fused_ata_pass(d_Q.get(), l, d_Z.get(), (step == 0 ? &pass_frob_sq : nullptr));
@@ -3046,63 +2996,30 @@ inline SvdResultGpu block_krylov_tsqr_core(int m, int n, int max_tile_rows, int 
         // 1) Replace any pre-QR zero columns in d_Z before Householder QR so orgqr
         //    cannot pollute later columns with arbitrary e_j directions.
         const double r_tol = 1e-13 * frob_A_sq;
-        {
-            const unsigned int col_grd = static_cast<unsigned int>(std::min(l, 65535));
-            kernel_col_norms_f64<<<std::max(1u, col_grd), 256, 0, stream>>>(d_Z.get(), n, l, d_col_norms.get());
-            HSK_CUDA_CHECK(cudaGetLastError());
-            HSK_CUDA_CHECK(cudaMemcpyAsync(h_col_norms.data(), d_col_norms.get(),
-                                           sizeof(double) * l, cudaMemcpyDeviceToHost, stream));
-            HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
-            bool any_zero = false;
-            for (int j = 0; j < l; ++j) {
-                h_mask[j] = (h_col_norms[j] <= r_tol) ? 1 : 0;
-                if (h_mask[j]) any_zero = true;
-            }
-            if (any_zero) {
-                HSK_CUDA_CHECK(cudaMemcpyAsync(d_mask.get(), h_mask.data(),
-                                               sizeof(int) * l, cudaMemcpyHostToDevice, stream));
-                const unsigned int gx = static_cast<unsigned int>(
-                    std::min<std::size_t>((static_cast<std::size_t>((n + 1) / 2) + 255) / 256, 65535));
-                const unsigned int gy = static_cast<unsigned int>(std::min(l, 65535));
-                kernel_replace_cols_gaussian_f64<<<dim3(std::max(1u, gx), std::max(1u, gy)), 256, 0, stream>>>(
-                    d_Z.get(), n, l, d_mask.get(),
-                    cfg.seed ^ (static_cast<std::uint64_t>(step + 1) * 0x9E3779B97F4A7C15ULL));
-                HSK_CUDA_CHECK(cudaGetLastError());
-                reorth_against_K(d_Z.get());
-            }
-        }
+        const std::uint64_t base = hsk1::splitmix64(
+            cfg.seed ^ (static_cast<std::uint64_t>(step + 1) * 0x9E3779B97F4A7C15ULL));
+        refills = 0;
+        const unsigned int col_grd = static_cast<unsigned int>(std::min(l, 65535));
+        kernel_col_norms_f64<<<std::max(1u, col_grd), 256, 0, stream>>>(d_Z.get(), n, l, d_col_norms.get());
+        HSK_CUDA_CHECK(cudaGetLastError());
+        HSK_CUDA_CHECK(cudaMemcpyAsync(h_col_norms.data(), d_col_norms.get(),
+                                       sizeof(double) * l, cudaMemcpyDeviceToHost, stream));
+        HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        refill_dropped(d_Z.get(), h_col_norms, r_tol, base, 0x9E3779B97F4A7C15ULL);
 
         qr_inplace_f64(H.solver(), d_Z.get(), n, l, /*form_q=*/true, d_R.get(), stream);
         std::swap(d_Q, d_Z);
 
         // 2) Check |R(j, j)| (NOT post-orgqr norms of d_Q, which are always 1.0) to
         //    replace linearly dependent nullspace columns with fresh directions orthogonal to d_K.
-        {
-            HSK_CUDA_CHECK(cudaMemcpy2DAsync(
-                h_rdiag.data(), sizeof(double),
-                d_R.get(), sizeof(double) * (static_cast<std::size_t>(l) + 1),
-                sizeof(double), static_cast<std::size_t>(l),
-                cudaMemcpyDeviceToHost, stream));
-            HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
-            bool any_drop = false;
-            for (int j = 0; j < l; ++j) {
-                h_mask[j] = (std::abs(h_rdiag[j]) <= r_tol) ? 1 : 0;
-                if (h_mask[j]) any_drop = true;
-            }
-            if (any_drop) {
-                HSK_CUDA_CHECK(cudaMemcpyAsync(d_mask.get(), h_mask.data(),
-                                               sizeof(int) * l, cudaMemcpyHostToDevice, stream));
-                const unsigned int gx = static_cast<unsigned int>(
-                    std::min<std::size_t>((static_cast<std::size_t>((n + 1) / 2) + 255) / 256, 65535));
-                const unsigned int gy = static_cast<unsigned int>(std::min(l, 65535));
-                kernel_replace_cols_gaussian_f64<<<dim3(std::max(1u, gx), std::max(1u, gy)), 256, 0, stream>>>(
-                    d_Q.get(), n, l, d_mask.get(),
-                    cfg.seed ^ (static_cast<std::uint64_t>(step + 1) * 0xBF58476D1CE4E5B9ULL));
-                HSK_CUDA_CHECK(cudaGetLastError());
-                reorth_against_K(d_Q.get());
-                qr_inplace_f64(H.solver(), d_Q.get(), n, l, /*form_q=*/true, nullptr, stream);
-            }
-        }
+        HSK_CUDA_CHECK(cudaMemcpy2DAsync(
+            h_rdiag.data(), sizeof(double),
+            d_R.get(), sizeof(double) * (static_cast<std::size_t>(l) + 1),
+            sizeof(double), static_cast<std::size_t>(l),
+            cudaMemcpyDeviceToHost, stream));
+        HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (refill_dropped(d_Q.get(), h_rdiag, r_tol, base, 0xBF58476D1CE4E5B9ULL))
+            qr_inplace_f64(H.solver(), d_Q.get(), n, l, /*form_q=*/true, nullptr, stream);
 
         if (cfg.use_krylov && k_filled < Ks) {
             const int take = std::min(l, Ks - k_filled);
@@ -3599,11 +3516,6 @@ enum class KernelType : int { RBF = 0, Linear = 1, Cosine = 2 };
 
 namespace detail {
 
-inline unsigned int kernel_grid(std::size_t count) {
-    const std::size_t blocks = count / 256 + (count % 256 != 0);
-    return static_cast<unsigned int>(std::max<std::size_t>(1, std::min<std::size_t>(blocks, 65535)));
-}
-
 inline void check_kernel_config(KernelType kt, double gamma) {
     if (kt != KernelType::RBF && kt != KernelType::Linear && kt != KernelType::Cosine)
         throw std::invalid_argument("unknown kernel type");
@@ -3968,18 +3880,6 @@ __global__ void kernel_rbf_vjp_tile(const T* XA, const T* XB, int d,
         double sum = 0.0;
         for (int w = 0; w < kWarps; ++w) sum += gamma_sums[w];
         if (sum != 0.0) atomicAdd(grad_gamma, sum);
-    }
-}
-
-template <typename T>
-__global__ void kernel_flag_nonfinite(const T* data, std::size_t count, int* bad) {
-    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < count; i += stride) {
-        if (!isfinite(data[i])) {
-            atomicExch(bad, 1);
-            return;
-        }
     }
 }
 
@@ -4355,18 +4255,16 @@ inline NystromFactorsGpuT<T> implicit_nystrom_fit_typed(
     detail::ScopedContext H(ctx);
     HSK_CUBLAS_CHECK(cublasSetStream(H.blas(), stream));
 
-    {
-        DeviceBuf<int> bad(1);
-        bad.zero(stream);
-        const std::size_t count = mul_size_t(n, d);
-        detail::kernel_flag_nonfinite<<<detail::kernel_grid(count), 256, 0, stream>>>(
-            d_X, count, bad.get());
-        HSK_CUDA_CHECK(cudaGetLastError());
-        int flag = 0;
-        HSK_CUDA_CHECK(cudaMemcpyAsync(&flag, bad.get(), sizeof(flag), cudaMemcpyDeviceToHost, stream));
+    detail::require_finite<T>(d_X, nullptr, mul_size_t(n, d), "implicit_nystrom_fit: non-finite X", stream);
+
+    const auto pack = [&](DeviceBuf<T>& U, DeviceBuf<T>& Lambda, double shift) {
         HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
-        if (flag) throw std::invalid_argument("implicit_nystrom_fit: non-finite X");
-    }
+        NystromFactorsGpuT<T> out;
+        out.n = n; out.k = k; out.shift_used = shift;
+        out.d_U = U.release();
+        out.d_Lambda = Lambda.release();
+        return out;
+    };
 
     DeviceBuf<T> d_Omega(nl), d_Y(nl);
     detail::kernel_fill_gaussian_f64<<<detail::kernel_grid(nl / 2 + nl % 2), 256, 0, stream>>>(
@@ -4389,10 +4287,15 @@ inline NystromFactorsGpuT<T> implicit_nystrom_fit_typed(
     const double shift_eps = std::is_same_v<T, float>
         ? std::max(cfg.shift_eps, static_cast<double>(std::numeric_limits<float>::epsilon()))
         : cfg.shift_eps;
-    const double base_shift = std::max(1e-14, shift_eps * y_frob);
+    const double base_shift = shift_eps * y_frob;
     if (!std::isfinite(y_frob) || !std::isfinite(base_shift) ||
         base_shift > static_cast<double>(std::numeric_limits<T>::max()))
         throw std::invalid_argument("implicit_nystrom_fit: non-finite norm or unrepresentable shift");
+    if (y_frob == 0.0) {  // zero kernel: nothing to factor, and no scale to shift by
+        DeviceBuf<T> zero_Lambda(k);
+        zero_Lambda.zero(stream);
+        return pack(d_Omega, zero_Lambda, 0.0);  // U is the first k of Omega's l columns
+    }
     const T nu_base = static_cast<T>(base_shift);
     const auto shift_y = [&](T shift) {
         detail::kernel_nystrom_shift<<<detail::kernel_grid(nl), 256, 0, stream>>>(
@@ -4428,7 +4331,7 @@ inline NystromFactorsGpuT<T> implicit_nystrom_fit_typed(
     T jitter = 0, applied_jitter = 0;
     for (int attempt = 0; attempt < 4; ++attempt) {
         if (attempt > 0) {
-            jitter = attempt == 1 ? std::max(T(1e-12), nu_base) : jitter * T(100);
+            jitter = attempt == 1 ? std::max(static_cast<T>(1e-12 * y_frob), nu_base) : jitter * T(100);
             if (!std::isfinite(nu_base + jitter))
                 throw std::invalid_argument("implicit_nystrom_fit: Cholesky shift overflowed");
             HSK_CUDA_CHECK(cudaMemcpyAsync(d_B.get(), d_B_backup.get(), b_bytes,
@@ -4481,13 +4384,7 @@ inline NystromFactorsGpuT<T> implicit_nystrom_fit_typed(
     detail::kernel_nystrom_eigs_f64<<<detail::kernel_grid(k), 256, 0, stream>>>(
         d_Sr.get(), out_Lambda.get(), k, nu_total);
     HSK_CUDA_CHECK(cudaGetLastError());
-    HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    NystromFactorsGpuT<T> out;
-    out.n = n; out.k = k; out.shift_used = nu_total;
-    out.d_U = out_U.release();
-    out.d_Lambda = out_Lambda.release();
-    return out;
+    return pack(out_U, out_Lambda, nu_total);
 }
 
 inline NystromFactorsGpu implicit_nystrom_fit(const double* d_X, int n, int d,
@@ -4509,9 +4406,9 @@ enum class PcgStatus : int { Converged = 0, MaxIters = 1, ZeroRhs = 2, Breakdown
 
 struct PcgResult {
     int iters = 0;
-    double rel_residual = 0.0;
+    double rel_residual = 0.0;             // max over columns
     std::vector<int> col_iters;
-    std::vector<double> col_rel_residual;
+    std::vector<double> col_rel_residual;  // true ||b - (K + lambda I) alpha|| / ||b||
     PcgStatus status = PcgStatus::MaxIters;
     std::vector<PcgStatus> col_status;
 };
@@ -4562,18 +4459,40 @@ __global__ void kernel_pcg_scale_rhs(const double* B, int n, int cols,
     }
 }
 
-__global__ void kernel_pcg_rescale_alpha(double* alpha, int n, std::size_t count,
-                                          const double* scale) {
+// V = A * scale per column: the answer in the caller's units. Sets bad[j] if column j is not finite.
+__global__ void kernel_pcg_answer(const double* A, int n, std::size_t count, const double* scale,
+                                  double* V, int* bad) {
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-    for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride)
-        alpha[i] *= scale[i / n];
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += stride) {
+        const std::size_t j = i / n;
+        V[i] = A[i] * scale[j];
+        if (!isfinite(V[i])) atomicExch(bad + j, 1);
+    }
 }
+
+// R = (B - KV) / scale per column: the true residual of V, in the units kernel_pcg_scale_rhs gave R.
+__global__ void kernel_pcg_true_residual(const double* B, const double* KV, int n, std::size_t count,
+                                         const double* scale, double* R) {
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += stride) {
+        const double s = scale[i / n];
+        R[i] = s > 0 ? (B[i] - KV[i]) / s : 0;
+    }
+}
+
+// CG updates its residual by recursion, and rounding makes that drift below the true residual.
+// A column that passes on the recursion but fails the check restarts from its true residual;
+// past the first restart or two only the rounding limit is left (as in native/nystrom_cpu.hpp).
+constexpr int kPcgMaxRestarts = 3;
 
 }  // namespace detail
 
 // Multi-RHS Batched Nystrom-PCG Solver:
 //   Solves (K + lambda * I) * Alpha[:, j] = B[:, j] for j in [0, num_rhs) simultaneously,
 //   with per-column convergence masking (zero division-by-zero on converged/zero columns).
+//   Mirrors detail::nystrom_pcg_solve_view in native/nystrom_cpu.hpp.
 inline PcgResult nystrom_pcg_solve_batched(
         KernelType kt,
         const double* d_X, int n, int d, double gamma,
@@ -4614,25 +4533,15 @@ inline PcgResult nystrom_pcg_solve_batched(
     const auto n_rhs = mul_size_t(n, num_rhs);
     const auto bytes = mul_size_t(n_rhs, sizeof(double));
     const int k = factors ? factors->k : 0;
+    const char* nonfinite = "nystrom_pcg_solve_batched: non-finite X, B or U";
+    detail::require_finite<double>(d_X, nullptr, mul_size_t(n, d), nonfinite, stream);
+    detail::require_finite<double>(d_B, nullptr, n_rhs, nonfinite, stream);
     std::vector<double> eigenvalues(k);
-    {
-        DeviceBuf<int> bad(1);
-        bad.zero(stream);
-        const auto check = [&](const double* ptr, std::size_t count) {
-            detail::kernel_flag_nonfinite<<<detail::kernel_grid(count), 256, 0, stream>>>(ptr, count, bad.get());
-            HSK_CUDA_CHECK(cudaGetLastError());
-        };
-        check(d_X, mul_size_t(n, d));
-        check(d_B, n_rhs);
-        if (k > 0) {
-            check(factors->d_U, mul_size_t(n, k));
-            HSK_CUDA_CHECK(cudaMemcpyAsync(eigenvalues.data(), factors->d_Lambda, sizeof(double) * k,
-                                           cudaMemcpyDeviceToHost, stream));
-        }
-        int flag = 0;
-        HSK_CUDA_CHECK(cudaMemcpyAsync(&flag, bad.get(), sizeof(flag), cudaMemcpyDeviceToHost, stream));
+    if (k > 0) {
+        detail::require_finite<double>(factors->d_U, nullptr, mul_size_t(n, k), nonfinite, stream);
+        HSK_CUDA_CHECK(cudaMemcpyAsync(eigenvalues.data(), factors->d_Lambda, sizeof(double) * k,
+                                       cudaMemcpyDeviceToHost, stream));
         HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
-        if (flag) throw std::invalid_argument("nystrom_pcg_solve_batched: non-finite X, B or U");
     }
 
     const double hi = k ? *std::max_element(eigenvalues.begin(), eigenvalues.end()) : 0;
@@ -4659,9 +4568,9 @@ inline PcgResult nystrom_pcg_solve_batched(
         }
     }
 
-    DeviceBuf<double> d_R(n_rhs), d_Z(n_rhs), d_P(n_rhs), d_Ap(n_rhs), d_tmp, d_weights;
-    DeviceBuf<double> d_dots(num_rhs), d_step(num_rhs), d_beta(num_rhs), d_rhs_scale(num_rhs);
-    DeviceBuf<int> d_active(num_rhs);
+    DeviceBuf<double> d_A(n_rhs), d_R(n_rhs), d_Z(n_rhs), d_P(n_rhs), d_Ap(n_rhs), d_tmp, d_weights;
+    DeviceBuf<double> d_dots(num_rhs), d_coef(num_rhs), d_rhs_scale(num_rhs);
+    DeviceBuf<int> d_active(num_rhs), d_bad(num_rhs);
     if (use_pc) {
         d_tmp.alloc(mul_size_t(k, num_rhs));
         d_weights.alloc(k);
@@ -4694,193 +4603,162 @@ inline PcgResult nystrom_pcg_solve_batched(
             &one, d_out, n));
     };
 
-    HSK_CUDA_CHECK(cudaMemsetAsync(d_Alpha, 0, bytes, stream));
+    HSK_CUDA_CHECK(cudaMemsetAsync(d_Alpha, 0, bytes, stream));  // best checked answer, in the caller's units
+    d_A.zero(stream);                                            // running answer for the scaled columns
     const unsigned int col_grd = static_cast<unsigned int>(std::min(num_rhs, 65535));
     detail::kernel_pcg_scale_rhs<<<col_grd, 256, 0, stream>>>(
         d_B, n, num_rhs, d_R.get(), d_rhs_scale.get());
     HSK_CUDA_CHECK(cudaGetLastError());
-    const unsigned int vec_gx = static_cast<unsigned int>(
-        std::max<std::size_t>(1u, std::min<std::size_t>((static_cast<std::size_t>(n) + 255) / 256, 65535)));
-    const dim3 vec_grd(vec_gx, col_grd);
+    const unsigned int vec_grd_x = detail::kernel_grid(n_rhs);
+    const dim3 vec_grd(detail::kernel_grid(n), col_grd);
 
-    std::vector<double> h_b_norm(num_rhs), h_rz_init(num_rhs, 0.0), h_rz_old(num_rhs, 0.0);
-    std::vector<double> h_rz_new(num_rhs, 0.0), h_pAp(num_rhs, 0.0), h_r_norm(num_rhs, 0.0);
-    std::vector<double> h_rel_res(num_rhs, 0.0), h_step(num_rhs, 0.0), h_beta(num_rhs, 0.0);
-    std::vector<int>    h_active(num_rhs, 0);
+    std::vector<double> b_norm(num_rhs), r_norm(num_rhs), rz_old(num_rhs), rz_new(num_rhs);
+    std::vector<double> pAp(num_rhs), coef(num_rhs);
+    std::vector<int> active(num_rhs), passed(num_rhs), broke(num_rhs), bad(num_rhs);
+    const auto any_active = [&] {
+        return std::any_of(active.begin(), active.end(), [](int a) { return a != 0; });
+    };
+    const auto read_columns = [&](const auto& d_values, auto& values) {
+        HSK_CUDA_CHECK(cudaGetLastError());
+        HSK_CUDA_CHECK(cudaMemcpyAsync(values.data(), d_values.get(), sizeof(values[0]) * num_rhs,
+                                       cudaMemcpyDeviceToHost, stream));
+        HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
+    };
+    const auto col_norms = [&](const double* x, std::vector<double>& out) {
+        detail::kernel_col_norms_f64<<<col_grd, 256, 0, stream>>>(x, n, num_rhs, d_dots.get());
+        read_columns(d_dots, out);
+    };
+    const auto col_dots = [&](const double* x, const double* y, std::vector<double>& out) {
+        detail::kernel_col_dots_f64<<<col_grd, 256, 0, stream>>>(x, y, n, num_rhs, d_dots.get());
+        read_columns(d_dots, out);
+    };
+    const auto send_active_and_coef = [&] {
+        HSK_CUDA_CHECK(cudaMemcpyAsync(d_active.get(), active.data(), sizeof(int) * num_rhs,
+                                       cudaMemcpyHostToDevice, stream));
+        HSK_CUDA_CHECK(cudaMemcpyAsync(d_coef.get(), coef.data(), sizeof(double) * num_rhs,
+                                       cudaMemcpyHostToDevice, stream));
+    };
+    const auto apply_operator = [&](const double* in, double* out) {
+        implicit_kernel_matmul(H.blas(), kt, d_X, n, d_X, n, d, gamma, in, num_rhs, out, stream, &kws);
+        detail::device_axpy_f64(n_rhs, lambda, in, out, stream);
+    };
 
-    detail::kernel_col_norms_f64<<<col_grd, 256, 0, stream>>>(d_R.get(), n, num_rhs, d_dots.get());
-    HSK_CUDA_CHECK(cudaGetLastError());
-    HSK_CUDA_CHECK(cudaMemcpyAsync(h_b_norm.data(), d_dots.get(),
-                                   sizeof(double) * num_rhs, cudaMemcpyDeviceToHost, stream));
-    HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    bool any_active = false;
-    for (int j = 0; j < num_rhs; ++j) {
-        if (h_b_norm[j] > 0.0) {
-            h_active[j] = 1;
-            h_rel_res[j] = 1.0;
-            any_active = true;
-        }
-    }
+    col_norms(d_R.get(), b_norm);
     PcgResult res;
-    res.col_iters.assign(static_cast<std::size_t>(num_rhs), 0);
-    res.col_rel_residual = h_rel_res;
-    res.col_status.assign(num_rhs, PcgStatus::MaxIters);
-    for (int j = 0; j < num_rhs; ++j)
-        if (!h_active[j]) res.col_status[j] = PcgStatus::ZeroRhs;
-    if (!any_active) {
+    res.col_iters.assign(num_rhs, 0);
+    res.col_rel_residual.assign(num_rhs, 0.0);
+    res.col_status.assign(num_rhs, PcgStatus::ZeroRhs);
+    for (int j = 0; j < num_rhs; ++j) {
+        active[j] = b_norm[j] > 0;
+        res.col_rel_residual[j] = active[j];  // exact while Alpha is 0
+    }
+    if (!any_active()) {
         res.status = PcgStatus::ZeroRhs;
         return res;
     }
 
-    const auto initialise_direction = [&] {
+    for (int cycle = 0; cycle <= detail::kPcgMaxRestarts; ++cycle) {
         apply_precond_batched(d_R.get(), d_Z.get());
-        detail::kernel_col_dots_f64<<<col_grd, 256, 0, stream>>>(
-            d_R.get(), d_Z.get(), n, num_rhs, d_dots.get());
-        HSK_CUDA_CHECK(cudaGetLastError());
-        HSK_CUDA_CHECK(cudaMemcpyAsync(h_rz_old.data(), d_dots.get(),
-                                       sizeof(double) * num_rhs, cudaMemcpyDeviceToHost, stream));
-        HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
-    };
-    initialise_direction();
-    if (use_pc) {
-        for (int j = 0; j < num_rhs; ++j)
-            if (h_active[j] && (!(h_rz_old[j] > 0) || !std::isfinite(h_rz_old[j]))) {
-                use_pc = false;
-                initialise_direction();
-                break;
+        col_dots(d_R.get(), d_Z.get(), rz_old);
+        if (cycle == 0 && use_pc) {
+            // An ill-conditioned projection can lose positivity through cancellation: use plain CG.
+            for (int j = 0; j < num_rhs; ++j)
+                if (active[j] && (!(rz_old[j] > 0) || !std::isfinite(rz_old[j]))) use_pc = false;
+            if (!use_pc) {
+                apply_precond_batched(d_R.get(), d_Z.get());
+                col_dots(d_R.get(), d_Z.get(), rz_old);
             }
+        }
+        HSK_CUDA_CHECK(cudaMemcpyAsync(d_P.get(), d_Z.get(), bytes, cudaMemcpyDeviceToDevice, stream));
+        const std::vector<double> rz_init = rz_old;
+        std::fill(passed.begin(), passed.end(), 0);  // met tol on the recursion
+        const int first_iter = res.iters;
+        while (res.iters < max_iters) {
+            for (int j = 0; j < num_rhs; ++j)
+                active[j] = active[j] && std::isfinite(rz_old[j]) && rz_old[j] > 0 &&
+                            rz_old[j] > 1e-30 * rz_init[j];
+            if (!any_active()) break;
+            apply_operator(d_P.get(), d_Ap.get());
+            col_dots(d_P.get(), d_Ap.get(), pAp);
+            for (int j = 0; j < num_rhs; ++j) {
+                coef[j] = active[j] ? rz_old[j] / pAp[j] : 0.0;
+                active[j] = active[j] && pAp[j] > 0 && std::isfinite(pAp[j]) && std::isfinite(coef[j]);
+            }
+            if (!any_active()) break;
+            send_active_and_coef();
+            detail::kernel_batched_pcg_step_alpha_r_f64<<<vec_grd, 256, 0, stream>>>(
+                n, num_rhs, d_active.get(), d_coef.get(), d_P.get(), d_Ap.get(), d_A.get(), d_R.get());
+            HSK_CUDA_CHECK(cudaGetLastError());
+            col_norms(d_R.get(), r_norm);
+            ++res.iters;
+            for (int j = 0; j < num_rhs; ++j) {
+                if (!active[j]) continue;
+                ++res.col_iters[j];
+                const double rel = r_norm[j] / b_norm[j];
+                passed[j] = rel <= tol;
+                active[j] = std::isfinite(rel) && rel > tol;
+            }
+            if (res.iters >= max_iters || !any_active()) break;
+            apply_precond_batched(d_R.get(), d_Z.get());
+            col_dots(d_R.get(), d_Z.get(), rz_new);
+            for (int j = 0; j < num_rhs; ++j) coef[j] = active[j] ? rz_new[j] / rz_old[j] : 0.0;
+            rz_old = rz_new;
+            send_active_and_coef();
+            detail::kernel_batched_pcg_update_p_f64<<<vec_grd, 256, 0, stream>>>(
+                n, num_rhs, d_active.get(), d_coef.get(), d_Z.get(), d_P.get());
+            HSK_CUDA_CHECK(cudaGetLastError());
+        }
+
+        if (cycle == 0)
+            for (int j = 0; j < num_rhs; ++j) broke[j] = b_norm[j] > 0 && !active[j] && !passed[j];
+        if (res.iters == first_iter) break;  // nothing moved: the last verdict stands
+        // Judge the vector the caller will receive, not the recursion. Z is free until the next cycle.
+        double* const d_V = d_Z.get();
+        const auto column = [&](double* d_mat, int j) { return d_mat + static_cast<std::size_t>(j) * n; };
+        d_bad.zero(stream);
+        detail::kernel_pcg_answer<<<vec_grd_x, 256, 0, stream>>>(
+            d_A.get(), n, n_rhs, d_rhs_scale.get(), d_V, d_bad.get());
+        read_columns(d_bad, bad);
+        for (int j = 0; j < num_rhs; ++j) {
+            if (!bad[j]) continue;
+            broke[j] = 1;  // never hand back inf / nan; 0 has residual 1
+            HSK_CUDA_CHECK(cudaMemsetAsync(column(d_V, j), 0, sizeof(double) * n, stream));
+        }
+        apply_operator(d_V, d_Ap.get());
+        detail::kernel_pcg_true_residual<<<vec_grd_x, 256, 0, stream>>>(
+            d_B, d_Ap.get(), n, n_rhs, d_rhs_scale.get(), d_R.get());
+        HSK_CUDA_CHECK(cudaGetLastError());
+        col_norms(d_R.get(), r_norm);
+        for (int j = 0; j < num_rhs; ++j) {
+            if (!(b_norm[j] > 0)) continue;
+            double rel = r_norm[j] / b_norm[j];
+            if (!std::isfinite(rel)) {
+                broke[j] = 1;
+                rel = std::numeric_limits<double>::infinity();
+            }
+            double& best = res.col_rel_residual[j];
+            active[j] = passed[j] && !broke[j] && rel > tol && (cycle == 0 || rel <= 0.5 * best);
+            // CG lowers the energy norm, so its first answer is kept even if the residual grew.
+            if (cycle == 0 || rel < best) {
+                HSK_CUDA_CHECK(cudaMemcpyAsync(column(d_Alpha, j), column(d_V, j), sizeof(double) * n,
+                                               cudaMemcpyDeviceToDevice, stream));
+                best = rel;
+            }
+        }
+        if (res.iters >= max_iters || !any_active()) break;
     }
-    HSK_CUDA_CHECK(cudaMemcpyAsync(d_P.get(), d_Z.get(), bytes, cudaMemcpyDeviceToDevice, stream));
-    for (int j = 0; j < num_rhs; ++j) {
-        h_rz_init[j] = h_active[j] ? std::abs(h_rz_old[j]) : 0.0;
-    }
-
-    res.rel_residual = 1.0;
-
-    for (int iter = 0; iter < max_iters; ++iter) {
-        const int it = iter + 1;
-        any_active = false;
-        for (int j = 0; j < num_rhs; ++j) {
-            if (h_active[j]) {
-                if (!std::isfinite(h_rz_old[j]) || !(h_rz_old[j] > 0) ||
-                    h_rz_old[j] <= 1e-30 * h_rz_init[j]) {
-                    h_active[j] = 0;
-                    res.col_status[j] = PcgStatus::Breakdown;
-                } else {
-                    any_active = true;
-                }
-            }
-        }
-        if (!any_active) break;
-
-        implicit_kernel_matmul(H.blas(), kt, d_X, n, d_X, n, d, gamma,
-                               d_P.get(), num_rhs, d_Ap.get(), stream, &kws);
-        detail::device_axpy_f64(n_rhs, lambda, d_P.get(), d_Ap.get(), stream);
-
-        detail::kernel_col_dots_f64<<<col_grd, 256, 0, stream>>>(
-            d_P.get(), d_Ap.get(), n, num_rhs, d_dots.get());
-        HSK_CUDA_CHECK(cudaGetLastError());
-        HSK_CUDA_CHECK(cudaMemcpyAsync(h_pAp.data(), d_dots.get(),
-                                       sizeof(double) * num_rhs, cudaMemcpyDeviceToHost, stream));
-        HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
-
-        any_active = false;
-        for (int j = 0; j < num_rhs; ++j) {
-            if (h_active[j]) {
-                if (h_pAp[j] > 0 && std::isfinite(h_pAp[j])) {
-                    h_step[j] = h_rz_old[j] / h_pAp[j];
-                    if (std::isfinite(h_step[j])) {
-                        any_active = true;
-                        continue;
-                    }
-                }
-                h_active[j] = 0;
-                h_step[j] = 0.0;
-                res.col_status[j] = PcgStatus::Breakdown;
-            } else {
-                h_step[j] = 0.0;
-            }
-        }
-        if (!any_active) break;
-
-        HSK_CUDA_CHECK(cudaMemcpyAsync(d_active.get(), h_active.data(),
-                                       sizeof(int) * num_rhs, cudaMemcpyHostToDevice, stream));
-        HSK_CUDA_CHECK(cudaMemcpyAsync(d_step.get(), h_step.data(),
-                                       sizeof(double) * num_rhs, cudaMemcpyHostToDevice, stream));
-        detail::kernel_batched_pcg_step_alpha_r_f64<<<vec_grd, 256, 0, stream>>>(
-            n, num_rhs, d_active.get(), d_step.get(),
-            d_P.get(), d_Ap.get(), d_Alpha, d_R.get());
-        HSK_CUDA_CHECK(cudaGetLastError());
-
-        detail::kernel_col_norms_f64<<<col_grd, 256, 0, stream>>>(
-            d_R.get(), n, num_rhs, d_dots.get());
-        HSK_CUDA_CHECK(cudaGetLastError());
-        HSK_CUDA_CHECK(cudaMemcpyAsync(h_r_norm.data(), d_dots.get(),
-                                       sizeof(double) * num_rhs, cudaMemcpyDeviceToHost, stream));
-        HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
-
-        res.iters = it;
-        any_active = false;
-        double max_rel = 0.0;
-        for (int j = 0; j < num_rhs; ++j) {
-            if (h_active[j]) {
-                h_rel_res[j] = h_r_norm[j] / h_b_norm[j];
-                res.col_iters[j] = it;
-                if (!std::isfinite(h_rel_res[j])) {
-                    h_active[j] = 0;
-                    res.col_status[j] = PcgStatus::Breakdown;
-                } else if (h_rel_res[j] <= tol) {
-                    h_active[j] = 0;
-                    res.col_status[j] = PcgStatus::Converged;
-                }
-            }
-            max_rel = std::max(max_rel, h_rel_res[j]);
-            if (h_active[j]) any_active = true;
-        }
-        res.rel_residual = max_rel;
-        if (!any_active || it == max_iters) break;
-
-        apply_precond_batched(d_R.get(), d_Z.get());
-        detail::kernel_col_dots_f64<<<col_grd, 256, 0, stream>>>(
-            d_R.get(), d_Z.get(), n, num_rhs, d_dots.get());
-        HSK_CUDA_CHECK(cudaGetLastError());
-        HSK_CUDA_CHECK(cudaMemcpyAsync(h_rz_new.data(), d_dots.get(),
-                                       sizeof(double) * num_rhs, cudaMemcpyDeviceToHost, stream));
-        HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
-
-        for (int j = 0; j < num_rhs; ++j) {
-            if (h_active[j]) {
-                h_beta[j] = h_rz_new[j] / h_rz_old[j];
-                h_rz_old[j] = h_rz_new[j];
-            } else {
-                h_beta[j] = 0.0;
-            }
-        }
-        HSK_CUDA_CHECK(cudaMemcpyAsync(d_active.get(), h_active.data(),
-                                       sizeof(int) * num_rhs, cudaMemcpyHostToDevice, stream));
-        HSK_CUDA_CHECK(cudaMemcpyAsync(d_beta.get(), h_beta.data(),
-                                       sizeof(double) * num_rhs, cudaMemcpyHostToDevice, stream));
-        detail::kernel_batched_pcg_update_p_f64<<<vec_grd, 256, 0, stream>>>(
-            n, num_rhs, d_active.get(), d_beta.get(), d_Z.get(), d_P.get());
-        HSK_CUDA_CHECK(cudaGetLastError());
-    }
-
-    detail::kernel_pcg_rescale_alpha<<<detail::kernel_grid(n_rhs), 256, 0, stream>>>(
-        d_Alpha, n, n_rhs, d_rhs_scale.get());
-    HSK_CUDA_CHECK(cudaGetLastError());
     HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    res.col_rel_residual = std::move(h_rel_res);
-    res.status = PcgStatus::Converged;  // All-zero RHS returned above.
     for (int j = 0; j < num_rhs; ++j) {
-        auto& status = res.col_status[j];
-        if (h_active[j] && res.col_rel_residual[j] <= tol) status = PcgStatus::Converged;
-        if (status == PcgStatus::Breakdown)
-            res.status = PcgStatus::Breakdown;
-        else if (status == PcgStatus::MaxIters && res.status != PcgStatus::Breakdown)
-            res.status = PcgStatus::MaxIters;
+        if (!(b_norm[j] > 0)) continue;
+        res.col_status[j] = res.col_rel_residual[j] <= tol ? PcgStatus::Converged
+                          : broke[j]                       ? PcgStatus::Breakdown
+                                                           : PcgStatus::MaxIters;
     }
+    res.rel_residual = *std::max_element(res.col_rel_residual.begin(), res.col_rel_residual.end());
+    for (PcgStatus status : {PcgStatus::Converged, PcgStatus::MaxIters, PcgStatus::Breakdown})  // worst last
+        if (std::find(res.col_status.begin(), res.col_status.end(), status) != res.col_status.end())
+            res.status = status;
     return res;
 }
 

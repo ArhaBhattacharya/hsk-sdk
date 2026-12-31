@@ -63,6 +63,8 @@ $$
 \Vert (I - Q Q^\top) A \Vert_2 \le 10 \sqrt{\frac{2}{\pi}} \max_{i=1,\dots,r} \Vert (I - Q Q^\top) A g_i \Vert_2, \quad g_i \sim \mathcal{N}(0, I_n)
 $$
 
+The bound needs probes $g_i$ that are independent of $\Omega$: probes inside the range of $Q$ would certify any error as zero. They are therefore drawn from a mixed copy of the user seed.
+
 ---
 
 ## 3. Implicit Kernel Randomized Nyström & PCG (`hsk.nystrom`)
@@ -73,7 +75,7 @@ For a symmetric positive semi-definite (PSD) kernel matrix $K \in \mathbb{R}^{n 
 
 1. Draw $\Omega = \mathrm{orth}(G) \in \mathbb{R}^{n \times l}$ via `SplitMix64` Box–Muller Gaussians.
 2. Compute $Y = K \Omega$ (with optional `power_iters`).
-3. Shift $Y_\nu = Y + \nu \Omega$ where $\nu = \max(10^{-14}, \epsilon_{\mathrm{shift}} \cdot \Vert Y \Vert_F)$ ($\epsilon_{\mathrm{shift}}$ = `shift_eps`), and form $B = \Omega^\top Y_\nu$.
+3. Shift $Y_\nu = Y + \nu \Omega$ where $\nu = \epsilon_{\mathrm{shift}} \cdot \Vert Y \Vert_F$ ($\epsilon_{\mathrm{shift}}$ = `shift_eps`), and form $B = \Omega^\top Y_\nu$.
 4. Factor $B = R^\top R$ via Cholesky (applying consistent adaptive diagonal jitter to both $B$ and $Y_\nu$ if needed).
 5. Solve $C = Y_\nu R^{-1}$ and compute thin SVD $C = U \Sigma V^\top$; set $\Lambda_i = \max(0, \Sigma_i^2 - \nu_{\text{total}})$.
 

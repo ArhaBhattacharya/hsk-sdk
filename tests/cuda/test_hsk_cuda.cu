@@ -314,6 +314,22 @@ int main() {
     for (std::size_t i = 0; i < cnt; ++i) md = std::max(md, std::abs(g[i] - h[i]));
     std::printf("gaussian CPU/GPU max diff %.3e\n", md);
     CHECK(md < 1e-13);  // device log/cos/sin may differ by ~1 ulp from libm
+
+    // Refilled columns take the CPU's streams (guarded_orth_against); columns with counter 0 stay.
+    constexpr int rows = 37, cols = 3;
+    const int ctr[cols] = {2, 0, 5};
+    const std::uint64_t salt = 0xBF58476D1CE4E5B9ULL, base = hsk::detail::mix_seed(77ULL);
+    MatrixXd want = MatrixXd::Ones(rows, cols);
+    auto d_cols = upload(want);
+    for (int j : {0, 2})
+      hsk::detail::fill_gaussian_splitmix64(want.col(j).data(), rows,
+                                            hsk::detail::mix_seed(base, static_cast<std::uint64_t>(ctr[j]) * salt));
+    int* d_ctr = to_dev(ctr, cols);
+    hsk_cuda::detail::kernel_replace_cols_gaussian_f64<<<dim3(1, cols), 256>>>(
+        d_cols.get(), rows, cols, d_ctr, base, salt);
+    HSK_CUDA_CHECK(cudaDeviceSynchronize());
+    CHECK(max_abs(from_dev(d_cols.get(), rows, cols) - want) < 1e-13);
+    cudaFree(d_ctr);
   }
 
   const Index m = 300, n = 220;
@@ -444,6 +460,24 @@ int main() {
     hsk_cuda::GpuStreamingSketch g_rt =
         hsk_cuda::GpuStreamingSketch::deserialize_hsk1(cpu_blob.data(), cpu_blob.size());
     CHECK(g_rt.serialize_hsk1() == cpu_blob);  // byte-identical HSK1 round trip
+
+    // A valid checksum over a non-finite payload is rejected everywhere, and changes nothing.
+    std::vector<std::uint8_t> nonfinite = cpu_blob;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::uint8_t* payload = nonfinite.data() + hsk_cuda::hsk1::kHeaderBytes;
+    std::memcpy(payload + 16, &nan, sizeof(nan));
+    hsk::detail::BlobHeader nf = hsk::detail::read_header(nonfinite.data(), nonfinite.size());
+    nf.checksum = hsk::detail::checksum_bytes(payload, hsk::detail::payload_doubles(nf));
+    hsk::detail::write_header(nonfinite.data(), nf);
+    const auto rejected = [&](auto&& use) {
+      return throws_type<std::invalid_argument>([&] { use(nonfinite.data(), nonfinite.size()); });
+    };
+    using GpuSketch = hsk_cuda::GpuStreamingSketch;
+    CHECK(rejected([&](const std::uint8_t* p, std::size_t size) { g_m.merge_bytes(p, size); }));
+    CHECK(rejected([&](const std::uint8_t* p, std::size_t size) { g_m.load_bytes(p, size); }));
+    CHECK(rejected([&](const std::uint8_t* p, std::size_t size) { GpuSketch::from_bytes(p, size); }));
+    CHECK(rejected([&](const std::uint8_t* p, std::size_t size) { GpuSketch::deserialize_hsk1(p, size); }));
+    CHECK(max_abs(from_dev(g_m.d_yt(), g_m.l(), m) - cpu.yt()) == 0.0);
 
     // ----- 3. finalize: rank clamp + SketchDiagnostics, CPU <-> GPU numerical parity -----
     hsk_cuda::SketchDiagnostics gd;

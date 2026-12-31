@@ -613,6 +613,8 @@ class Sketch {
     const std::size_t hdr_bytes = h.header_bytes();
     if (hd::checksum_bytes(v.data + hdr_bytes, hd::payload_doubles(h)) != h.checksum)
       throw std::runtime_error("hsk blob: corrupt (checksum mismatch)");
+    if (!hd::finite_from_bytes(v.data + hdr_bytes, hd::payload_doubles(h)))
+      throw std::invalid_argument("hsk blob: sketch state is not finite");
     const std::size_t ny = static_cast<std::size_t>(l_) * static_cast<std::size_t>(m_);
     const std::size_t nw = static_cast<std::size_t>(s_) * static_cast<std::size_t>(n_);
     std::memcpy(yt_, v.data + hdr_bytes, ny * 8);
@@ -644,6 +646,8 @@ class Sketch {
       hd::copy_from_bytes_and_checksum(sk->w_, v.data + hdr_bytes + ny * 8, nw, cs);
       if (cs.digest() != h.checksum)
         throw std::runtime_error("hsk blob: corrupt (checksum mismatch)");
+      if (!sk->yt_c().allFinite() || !sk->w_c().allFinite())
+        throw std::invalid_argument("hsk blob: sketch state is not finite");
     }
     return sk;
   }
@@ -822,15 +826,17 @@ decltype(auto) dispatch_dense_2d(nb::handle A_obj, const char* caller, Fn&& fn) 
 // Centered HMT residual norm estimate (for block_krylov_* when col_mean != nullptr).
 template <class MatView>
 double centered_residual_norm_estimate(const MatView& view, const MatrixXd& basis, bool compute_u,
-                                       const VectorXd* col_mean, int r = 10, std::uint64_t seed = 7) {
+                                       const VectorXd* col_mean, std::uint64_t seed) {
+  constexpr int r = 10;
   if (col_mean == nullptr) {
     return compute_u ? hsk::residual_norm_estimate(view, basis, r, seed)
                      : hsk::residual_norm_estimate_right(view, basis, r, seed);
   }
   const Index m = view.rows(), n = view.cols();
-  if (m == 0 || n == 0 || r <= 0) return 0.0;
+  if (m == 0 || n == 0) return 0.0;
   MatrixXd G(n, r);
-  hd::fill_gaussian_splitmix64(G.data(), static_cast<std::size_t>(G.size()), seed);
+  hd::fill_gaussian_splitmix64(G.data(), static_cast<std::size_t>(G.size()),
+                               hd::mix_seed(seed, hd::kCertificateSalt));
   if (!compute_u && basis.cols() > 0) {
     G.noalias() -= basis * (basis.transpose() * G);
   }
@@ -844,7 +850,7 @@ double centered_residual_norm_estimate(const MatView& view, const MatrixXd& basi
     AG.noalias() -= basis * (basis.transpose() * AG);
   }
   constexpr double kSqrt2OverPi = 0.7978845608028654;
-  return 10.0 * kSqrt2OverPi * AG.colwise().norm().maxCoeff();
+  return 10.0 * kSqrt2OverPi * AG.colwise().stableNorm().maxCoeff();
 }
 
 // ---------------------------------------------------------------------------
@@ -912,12 +918,13 @@ nb::tuple rsvd_coo_dispatch(Index m, Index n, nb::object r_obj, nb::object c_obj
     for (std::size_t k = 0; k < nnz; ++k) {
       if (rp[k] < 0 || rp[k] >= m || cp[k] < 0 || cp[k] >= n)
         throw std::out_of_range("COO index outside matrix shape");
+      if (!std::isfinite(vp[k])) throw std::invalid_argument("rsvd_coo: non-finite values");
       trips.emplace_back(static_cast<int>(rp[k]), static_cast<int>(cp[k]), vp[k]);
     }
     SpMat A(m, n);
     A.setFromTriplets(trips.begin(), trips.end());
     res = hsk::rsvd(A, make_opts(rank, oversample, power_iters, c_factor, seed));
-    cert = hsk::residual_norm_estimate(A, res.U);
+    cert = hsk::residual_norm_estimate(A, res.U, 10, seed);
   }
   return nb::make_tuple(std::move(res.U), std::move(res.S), std::move(res.V), cert);
 }
@@ -937,7 +944,7 @@ nb::tuple rsvd_csr_dispatch(Index m, Index n, nb::object indptr, nb::object indi
                           nb::gil_scoped_release release;
                           view.validate();
                           res = hsk::rsvd(view, make_opts(rank, oversample, power_iters, c_factor, seed));
-                          cert = hsk::residual_norm_estimate(view, res.U);
+                          cert = hsk::residual_norm_estimate(view, res.U, 10, seed);
                         }
                         return nb::make_tuple(std::move(res.U), std::move(res.S), std::move(res.V), cert);
                       });
@@ -956,7 +963,7 @@ nb::tuple rsvd_dense_dispatch(nb::object A, Index rank, Index oversample, int po
                                nb::gil_scoped_release release;
                                view.validate_finite();
                                res = hsk::rsvd(view, make_opts(rank, oversample, power_iters, c_factor, seed));
-                               cert = hsk::residual_norm_estimate(view, res.U);
+                               cert = hsk::residual_norm_estimate(view, res.U, 10, seed);
                              }
                              return nb::make_tuple(std::move(res.U), std::move(res.S), std::move(res.V), cert);
                            });
@@ -993,7 +1000,7 @@ nb::tuple block_krylov_csr_dispatch(Index m, Index n, nb::object indptr, nb::obj
                           const VectorXd* cm_ptr = col_mean ? &*col_mean : nullptr;
                           res = hsk::block_krylov_svd(view, opts, has_seed ? &seed_ref : nullptr, cm_ptr);
                           cert = centered_residual_norm_estimate(
-                              view, compute_u ? res.U : res.V, compute_u, cm_ptr);
+                              view, compute_u ? res.U : res.V, compute_u, cm_ptr, seed);
                         }
                         nb::object u_out = compute_u ? nb::cast(std::move(res.U)) : nb::object(nb::none());
                         return nb::make_tuple(std::move(u_out), std::move(res.S), std::move(res.V), cert);
@@ -1067,7 +1074,7 @@ nb::tuple block_krylov_dense_dispatch(nb::object A, Index rank, Index oversample
                                  Eigen::Ref<const MatrixXd> seed_ref(seed_mat);
                                  res = hsk::block_krylov_svd(view, opts, has_seed ? &seed_ref : nullptr, cm_ptr);
                                  cert = centered_residual_norm_estimate(
-                                     view, compute_u ? res.U : res.V, compute_u, cm_ptr);
+                                     view, compute_u ? res.U : res.V, compute_u, cm_ptr, seed);
                                }
                              }
                              nb::object u_out = compute_u ? nb::cast(std::move(res.U)) : nb::object(nb::none());
