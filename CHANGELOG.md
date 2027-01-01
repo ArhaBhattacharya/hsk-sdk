@@ -39,6 +39,7 @@ A bugfix release. Most of these bugs returned a wrong answer, or hid a failure, 
 - **`adaptive_rsvd`** warns when `max_rank` is reached before the target.
 - **`recommend_topk`** fills slots it cannot fill with item `-1` and score `-inf`. It used to return excluded items.
 - **Native worker pool:** it survives `fork()`, and no longer blocks interpreter exit on Windows (MinGW builds).
+- **CUDA errors:** after a caught CUDA error such as out-of-memory, the next healthy call raised the same error again. Sparse updates from host arrays raised it after the data had been added, so a retry counted the data twice.
 - **CUDA:** the dense staging buffer is kept per device.
 
 ### Removed

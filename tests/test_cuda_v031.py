@@ -155,6 +155,28 @@ def test_row8_out_of_memory_reaches_the_caller():
 
 
 # ---------------------------------------------------------------------------
+# CUDA keeps an error until it is read, so a caught failure must not reach the next call
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("update", ["coo", "csr", "dense"])
+def test_failed_call_does_not_affect_the_next_one(update):
+    A = np.arange(1.0, 49.0).reshape(8, 6)
+    csr = sp.csr_matrix(A)
+    coo = csr.tocoo()
+    want, got = (cuda.GpuStreamingSketch(8, 6, 3, 2, 4.0, 8.0, 19, "hybrid", 4, 4) for _ in range(2))
+    add = {
+        "coo": lambda sk: sk.update_coo(coo.row, coo.col, coo.data),
+        "csr": lambda sk: sk.update_csr(csr.indptr, csr.indices, csr.data),
+        "dense": lambda sk: sk.update_dense(A),
+    }[update]
+    add(want)
+    with pytest.raises(RuntimeError, match="HSK CUDA error.*out of memory"):   # about 1 TB of state
+        cuda.GpuStreamingSketch(2_000_000_000, 600, 50, 10, 4.0, 8.0, 19, "hybrid", 4, 4)
+    add(got)                                         # used to raise, for COO and CSR after adding the data
+    np.testing.assert_allclose(got.yt, want.yt, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(got.w, want.w, rtol=1e-12, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
 # Row 9: non-finite state must never be finalized, loaded or merged
 # ---------------------------------------------------------------------------
 def _sketch(family):

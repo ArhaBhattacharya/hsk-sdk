@@ -52,13 +52,23 @@
 // -----------------------------------------------------------------------------
 //  Exception-based error checking (never calls std::abort() inside Python/SQL)
 // -----------------------------------------------------------------------------
+namespace hsk_cuda {
+// The CUDA runtime keeps an error until cudaGetLastError() reads it, and the check after each kernel
+// launch reads it. Clear it before throwing, or the next healthy launch reports this error again.
+[[noreturn]] inline void throw_gpu_error(const char* library, const char* file, int line,
+                                         const std::string& what) {
+    (void)cudaGetLastError();
+    throw std::runtime_error(std::string("HSK ") + library + " error at " + file + ":" +
+                             std::to_string(line) + ": " + what);
+}
+}  // namespace hsk_cuda
+
 #define HSK_CUDA_CHECK(call)                                                   \
     do {                                                                       \
         cudaError_t _err = (call);                                             \
         if (_err != cudaSuccess) {                                             \
-            throw std::runtime_error(                                          \
-                std::string("HSK CUDA error at ") + __FILE__ + ":" +           \
-                std::to_string(__LINE__) + ": " + cudaGetErrorString(_err));   \
+            ::hsk_cuda::throw_gpu_error("CUDA", __FILE__, __LINE__,            \
+                cudaGetErrorString(_err));                                     \
         }                                                                      \
     } while (0)
 
@@ -66,10 +76,8 @@
     do {                                                                       \
         cublasStatus_t _st = (call);                                           \
         if (_st != CUBLAS_STATUS_SUCCESS) {                                    \
-            throw std::runtime_error(                                          \
-                std::string("HSK cuBLAS error at ") + __FILE__ + ":" +         \
-                std::to_string(__LINE__) + ": code " +                         \
-                std::to_string(static_cast<int>(_st)));                        \
+            ::hsk_cuda::throw_gpu_error("cuBLAS", __FILE__, __LINE__,          \
+                "code " + std::to_string(static_cast<int>(_st)));              \
         }                                                                      \
     } while (0)
 
@@ -77,10 +85,8 @@
     do {                                                                       \
         cusolverStatus_t _st = (call);                                         \
         if (_st != CUSOLVER_STATUS_SUCCESS) {                                  \
-            throw std::runtime_error(                                          \
-                std::string("HSK cuSOLVER error at ") + __FILE__ + ":" +       \
-                std::to_string(__LINE__) + ": code " +                         \
-                std::to_string(static_cast<int>(_st)));                        \
+            ::hsk_cuda::throw_gpu_error("cuSOLVER", __FILE__, __LINE__,        \
+                "code " + std::to_string(static_cast<int>(_st)));              \
         }                                                                      \
     } while (0)
 
@@ -88,10 +94,8 @@
     do {                                                                       \
         cusparseStatus_t _st = (call);                                         \
         if (_st != CUSPARSE_STATUS_SUCCESS) {                                  \
-            throw std::runtime_error(                                          \
-                std::string("HSK cuSPARSE error at ") + __FILE__ + ":" +     \
-                std::to_string(__LINE__) + ": code " +                        \
-                std::to_string(static_cast<int>(_st)));                        \
+            ::hsk_cuda::throw_gpu_error("cuSPARSE", __FILE__, __LINE__,        \
+                "code " + std::to_string(static_cast<int>(_st)));              \
         }                                                                      \
     } while (0)
 
