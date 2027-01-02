@@ -203,12 +203,47 @@ def test_cuda_torch_rbf_kernel_gradcheck(mode):
     rows = xa.shape[0] if mode != "asymmetric" else xb.shape[0]
     omega = torch.randn(rows, 2, dtype=torch.float64, device="cuda", requires_grad=True)
     gamma = torch.tensor(0.21, dtype=torch.float64, device="cuda", requires_grad=True)
+    # The VJP kernel adds each pair's term with atomicAdd. The order varies from run to run, and with it
+    # the rounding: at most about 1e-14 for sums this small. Anything larger is a bug.
+    tol = dict(eps=1e-6, atol=1e-5, rtol=1e-4, nondet_tol=1e-12)
     if mode == "self":
         assert torch.autograd.gradcheck(lambda a, o, g: rbf_kernel_matmul(a, o, gamma=g),
-                                        (xa, omega, gamma), eps=1e-6, atol=1e-5, rtol=1e-4)
+                                        (xa, omega, gamma), **tol)
     else:
         assert torch.autograd.gradcheck(lambda a, o, b, g: rbf_kernel_matmul(a, o, b, gamma=g),
-                                        (xa, omega, xb, gamma), eps=1e-6, atol=1e-5, rtol=1e-4)
+                                        (xa, omega, xb, gamma), **tol)
+
+
+@pytest.mark.parametrize("mode", ["asymmetric", "self"])
+def test_cuda_rbf_vjp_repeats_to_rounding(mode, record_property):
+    """Repeated calls may differ only by the order of additions. Large enough for many blocks and tiles."""
+    rng = np.random.default_rng(13)
+    X, Om, H = rng.normal(size=(300, 4)), rng.normal(size=(300, 2)), rng.normal(size=(300, 2))
+    Xb = rng.normal(size=(280, 4)) if mode == "asymmetric" else None
+    if Xb is not None:
+        Om = Om[:280]
+    args = (X, np.asfortranarray(Om), np.asfortranarray(H), Xb)
+    first = cuda.rbf_vjp(*args, gamma=0.21, k_tile=128)
+    b = X if Xb is None else Xb
+    d = X[:, None] - b[None]
+    sq = (d ** 2).sum(-1)
+    K = np.exp(-0.21 * sq)
+    weight = np.abs(H @ Om.T) * K
+    terms = 0.42 * weight[:, :, None] * np.abs(d)             # magnitudes of what the kernel adds up
+    total_a, total_b = terms.sum(1), terms.sum(0)
+    if Xb is None:
+        total_a = total_a + total_b
+    bound = [total_a, total_b, K.T @ np.abs(H), (weight * sq).sum()]
+    worst = 0.0
+    for _ in range(30):
+        again = cuda.rbf_vjp(*args, gamma=0.21, k_tile=128)
+        for name, one, two, size in zip(("X_A", "X_B", "Omega", "gamma"), first, again, bound):
+            if one is None:
+                continue
+            diff = np.abs(np.asarray(one) - np.asarray(two))
+            assert (diff <= 1e-13 * size).all(), f"{name}: {diff.max():.3e}"
+            worst = max(worst, float(diff.max()))
+    record_property("max_repeat_diff", f"{worst:.3e}")
 
 
 @pytest.mark.parametrize("status,rhs,max_iters", [

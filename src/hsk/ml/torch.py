@@ -39,6 +39,16 @@ def _from_device_tensor(value):
     return torch.from_dlpack(value)
 
 
+# Every tensor passed to hsk_cuda or the native engine goes through one of these two. DLPack refuses a
+# tensor that requires grad, even under no_grad, and tensors saved by autograd still do in backward().
+def _row_major(t: torch.Tensor | None) -> torch.Tensor | None:
+    return None if t is None else t.detach().contiguous()
+
+
+def _col_major(t: torch.Tensor | None) -> torch.Tensor | None:
+    return None if t is None else t.detach().mT.contiguous().mT
+
+
 def _autocast_off(device: torch.device):
     dev = device.type if device.type in ("cuda", "cpu") else "cpu"
     if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
@@ -53,9 +63,8 @@ class RBFKernelMatmul(torch.autograd.Function):
     def forward(ctx, X_A, Omega, X_B, gamma, self_kernel: bool, k_tile: int):
         from hsk import engine
         cuda = engine._get_cuda_module()
-        xa = X_A.detach().contiguous()
-        xb = None if self_kernel else X_B.detach().contiguous()
-        omega = Omega.detach().mT.contiguous().mT
+        xa, omega = _row_major(X_A), _col_major(Omega)
+        xb = None if self_kernel else _row_major(X_B)
         gamma_value = float(gamma.detach().item())
         out = cuda.kernel_matmul(
             xa, omega, xb, "rbf", gamma_value, int(k_tile),
@@ -79,10 +88,8 @@ class RBFKernelMatmul(torch.autograd.Function):
                 "double backward is not supported by the CUDA RBF kernel; use create_graph=False, "
                 "or CPU tensors, whose PyTorch path supports higher derivatives")
         xa, omega, xb_saved = ctx.saved_tensors
-        xa = xa.detach()
-        omega = omega.detach()
-        xb = None if ctx.self_kernel else xb_saved.detach().contiguous()
-        h = grad_output.detach().mT.contiguous().mT
+        xa, omega, h = _row_major(xa), _col_major(omega), _col_major(grad_output)
+        xb = None if ctx.self_kernel else _row_major(xb_saved)
         dtype = "float32" if xa.dtype == torch.float32 else "float64"
         da, db, dom, dg = ctx.cuda.rbf_vjp(
             xa, omega, h, xb, ctx.gamma_value, ctx.k_tile,
@@ -446,7 +453,7 @@ class _RbfPlan(_SolvePlan):
         return lambda V: rbf_kernel_matmul(X, V, gamma=self.gamma, k_tile=self.k_tile)
 
     def _run(self, tensors, B, mu, x0):
-        dtype, X, B = B.dtype, tensors[0].double().contiguous(), B.double()
+        dtype, X, B = B.dtype, _row_major(tensors[0].double()), B.double()
         cuda = _cuda_module_or_none() if X.is_cuda else None
         if not X.is_cuda and X.device.type != "cpu" or X.is_cuda and cuda is None:
             result = super()._run((X,), B, mu, x0)
@@ -456,9 +463,8 @@ class _RbfPlan(_SolvePlan):
 
     def _run_engine(self, cuda, X, B, mu, x0):
         """Native CPU engine when `cuda` is None."""
-        def colmajor(t):
-            return None if t is None else t.double().mT.contiguous().mT
-
+        X, B = _row_major(X), _col_major(B)
+        x0, Z = (None if t is None else _col_major(t.double()) for t in (x0, self.Z))
         fit = dict(rank=self.rank, oversample=self.oversample, seed=self.seed, k_tile=self.k_tile)
         if not self.fitted and self.rank:
             if cuda is None:
@@ -468,17 +474,18 @@ class _RbfPlan(_SolvePlan):
                 U, Lam, _ = cuda.nystrom_fit(X, "rbf", self.gamma, return_device=True, **fit)
                 self.factors = _from_device_tensor(U), _from_device_tensor(Lam)
         self.fitted = True
-        U, Lam = (None, None) if self.factors is None else self.factors
+        U, Lam = (None, None) if self.factors is None else (f.double() for f in self.factors)
+        U, Lam = _col_major(U), _row_major(Lam)
         if cuda is None:
             r = ny.nystrom_pcg_solve_batched(
                 X.numpy(), B.numpy(), mu, gamma=self.gamma, tol=self.tol, max_iters=self.max_iters, k_tile=self.k_tile,
-                factors=None if U is None else ny.NystromFactors(U.double().numpy(), Lam.double().numpy(), 0.0),
-                x0=None if x0 is None else x0.double().numpy(), Z=None if self.Z is None else self.Z.double().numpy())
+                factors=None if U is None else ny.NystromFactors(U.numpy(), Lam.numpy(), 0.0),
+                x0=None if x0 is None else x0.numpy(), Z=None if Z is None else Z.numpy())
             return (torch.from_numpy(np.array(r.alpha)), r.iters, tuple(map(int, r.col_iters)),
                     tuple(map(float, r.col_rel_residual)), r.col_status)
         alpha, iters, _, col_iters, col_rel, _, col_status = cuda.nystrom_pcg_batched(
-            X, "rbf", self.gamma, mu, colmajor(B), colmajor(U), None if Lam is None else Lam.double().contiguous(),
-            self.tol, self.max_iters, self.k_tile, return_device=True, x0=colmajor(x0), Z=colmajor(self.Z))
+            X, "rbf", self.gamma, mu, B, U, Lam, self.tol, self.max_iters, self.k_tile,
+            return_device=True, x0=x0, Z=Z)
         return (_from_device_tensor(alpha), iters, tuple(map(int, col_iters)), tuple(map(float, col_rel)),
                 tuple(PcgStatus(int(s)) for s in col_status))
 
@@ -517,9 +524,10 @@ class _SpdSolve(torch.autograd.Function):
     def backward(ctx, grad_output):
         if torch.is_grad_enabled():
             raise RuntimeError("double backward is not supported by the SPD solves; use create_graph=False")
-        X, *tensors = ctx.saved_tensors                  # raises if a saved tensor was edited in place
+        # Raises if a saved tensor was edited in place. Saved leaves still require grad here.
+        X, *tensors = (t.detach() for t in ctx.saved_tensors)
         _, _, need_b, need_mu, *needed = ctx.needs_input_grad
-        adjoint, _ = ctx.plan.solve(tensors, grad_output, ctx.mu, where="adjoint")
+        adjoint, _ = ctx.plan.solve(tensors, grad_output.detach(), ctx.mu, where="adjoint")
         grads = ctx.plan.vjp(tensors, X, -adjoint, needed) if any(needed) else [None] * len(needed)
         g_mu = None
         if need_mu:

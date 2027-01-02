@@ -160,14 +160,17 @@ def test_torch_solves_pass_gradcheck(rank):
     kw = dict(dtype=torch.float64, device="cuda")
     X, b = torch.randn(14, 3, **kw, requires_grad=True), torch.randn(14, 2, **kw, requires_grad=True)
     mu, gamma = (torch.tensor(v, **kw, requires_grad=True) for v in (0.1, 0.3))
+    # Repeated backward passes may differ by rounding, because the VJP kernel adds with atomicAdd in any
+    # order. The limit is 1e-10, about the accuracy of the solves themselves (tol / mu = 1e-11).
+    check = dict(eps=1e-6, atol=1e-4, nondet_tol=1e-10)
     assert torch.autograd.gradcheck(lambda X, b, mu, g: rbf_kernel_solve(X, b, mu, gamma=g, rank=rank, tol=1e-12),
-                                    (X, b, mu, gamma), eps=1e-6, atol=1e-4)
+                                    (X, b, mu, gamma), **check)
     A = (X @ X.mT + torch.eye(14, **kw)).detach().requires_grad_()
     assert torch.autograd.gradcheck(lambda A, b, mu: spd_solve(0.5 * (A + A.mT), b, mu=mu, rank=rank, tol=1e-13),
-                                    (A, b, mu), eps=1e-6, atol=1e-4)
+                                    (A, b, mu), **check)
     assert torch.autograd.gradcheck(
         lambda F, b, mu: spd_solve(lambda V, F: F @ (F.mT @ V), b, mu=mu, params=(F,), rank=rank, tol=1e-13),
-        (X, b, mu), eps=1e-6, atol=1e-4)
+        (X, b, mu), **check)
 
 
 def test_torch_kernel_solve_matches_cpu_and_uses_the_cuda_engine(monkeypatch):

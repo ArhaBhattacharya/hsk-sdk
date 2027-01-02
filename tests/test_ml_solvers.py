@@ -324,18 +324,37 @@ def test_no_warnings_in_normal_use(backend):
 # The CUDA engine call, against a stand-in with the signatures in native/cuda_bindings.cpp
 # ---------------------------------------------------------------------------
 class _FakeCuda:
+    """Runs on the CPU, but takes tensors only the way hsk_cuda does: through a DLPack export.
+
+    That matters for tensors that require grad. DLPack always refuses them, while ``Tensor.numpy()``
+    accepts them under no_grad, so a missing detach() is invisible on the CPU engine.
+    """
+
+    def __init__(self):
+        self.calls = []
+
+    def _import(self, name, **tensors):
+        out = []
+        for arg, t in tensors.items():
+            assert t is None or not t.requires_grad, f"{name}: {arg} requires grad"
+            if t is not None:
+                assert (t if arg in ("X", "X_A", "X_B", "Lambda") else t.mT).is_contiguous(), f"{name}: {arg} layout"
+            out.append(None if t is None else torch.from_dlpack(t.__dlpack__()))
+        self.calls.append(name)
+        return out
+
     def nystrom_fit(self, X, kernel="rbf", gamma=0.05, rank=64, oversample=16, power_iters=0, shift_eps=1e-12,
                     seed=42, k_tile=1024, return_device=False, compute_dtype="float64"):
-        assert return_device and X.is_contiguous()
+        assert return_device
+        X, = self._import("nystrom_fit", X=X)
         f = ny.implicit_nystrom_fit(X.numpy(), kernel=kernel, gamma=gamma, rank=rank, oversample=oversample,
                                     seed=seed, k_tile=k_tile)
         return torch.from_numpy(np.array(f.U)), torch.from_numpy(np.array(f.Lambda)), f.shift_used
 
     def nystrom_pcg_batched(self, X, kernel, gamma, lam, B, U=None, Lambda=None, tol=1e-8, max_iters=200, k_tile=1024,
                             return_device=False, x0=None, Z=None):
-        assert return_device and X.is_contiguous()
-        for t in (B, U, x0, Z):
-            assert t is None or t.mT.is_contiguous(), "the binding needs column-major arrays"
+        assert return_device
+        X, B, U, Lambda, x0, Z = self._import("nystrom_pcg_batched", X=X, B=B, U=U, Lambda=Lambda, x0=x0, Z=Z)
         r = ny.nystrom_pcg_solve_batched(
             X.numpy(), B.numpy(), lam, kernel=kernel, gamma=gamma, tol=tol, max_iters=max_iters, k_tile=k_tile,
             factors=None if U is None else ny.NystromFactors(U.numpy(), Lambda.numpy(), 0.0),
@@ -343,10 +362,82 @@ class _FakeCuda:
         return (torch.from_numpy(np.array(r.alpha)), r.iters, r.rel_residual, r.col_iters, r.col_rel_residual,
                 int(r.status), [int(s) for s in r.col_status])
 
+    def kernel_matmul(self, X_A, Omega, X_B=None, kernel="rbf", gamma=0.05, k_tile=1024, return_device=False,
+                      compute_dtype="float64"):
+        assert return_device and kernel == "rbf"
+        X_A, Omega, X_B = self._import("kernel_matmul", X_A=X_A, Omega=Omega, X_B=X_B)
+        return torch.exp(-gamma * torch.cdist(X_A, X_A if X_B is None else X_B) ** 2) @ Omega
+
+    def rbf_vjp(self, X_A, Omega, H, X_B=None, gamma=0.05, k_tile=1024, compute_dtype="float64", return_device=False):
+        assert return_device
+        X_A, Omega, H, X_B = self._import("rbf_vjp", X_A=X_A, Omega=Omega, H=H, X_B=X_B)
+        with torch.enable_grad():
+            a, om = X_A.clone().requires_grad_(), Omega.clone().requires_grad_()
+            b = a if X_B is None else X_B.clone().requires_grad_()
+            g = torch.tensor(gamma, dtype=a.dtype, requires_grad=True)
+            out = torch.exp(-g * ((a[:, None] - b[None]) ** 2).sum(-1)) @ om
+        da, dom, dg, *db = torch.autograd.grad(out, (a, om, g) if X_B is None else (a, om, g, b), H)
+        return da, db[0] if db else None, dom, float(dg)
+
+
+@pytest.fixture
+def fake_cuda(monkeypatch):
+    """Every tensor claims to be on the GPU, so the public functions take their CUDA path."""
+    fake = _FakeCuda()
+    monkeypatch.setattr(engine, "_get_cuda_module", lambda: fake)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True), raising=False)
+    return fake
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, F64])
+@pytest.mark.parametrize("leaves", [True, False])
+@pytest.mark.parametrize("rank", [0, 6])
+def test_rbf_kernel_solve_exports_only_detached_tensors(fake_cuda, rank, leaves, dtype):
+    """Everything that can require grad does: leaves or results of other operations, and the start tensors."""
+    inputs = [_randn(14, 3, grad=True), _randn(14, 2, seed=1, grad=True), _leaf(0.1), _leaf(0.3)]
+    inputs = [t.detach().to(dtype).requires_grad_() for t in inputs]
+    X, b, mu, gamma = inputs if leaves else [t * 1.0 for t in inputs]
+    start = dict(x0=_randn(14, 2, seed=2, grad=True), Z=_randn(14, 2, seed=3, grad=True))
+    x, info = rbf_kernel_solve(X, b, mu, gamma=gamma, rank=rank, return_info=True, **start)
+    got = torch.autograd.grad(x.square().sum(), inputs)
+    assert fake_cuda.calls == ["nystrom_fit"] * (rank > 0) + [
+        "nystrom_pcg_batched", "nystrom_pcg_batched", "kernel_matmul", "rbf_vjp"]
+    ref = [t.detach().double().requires_grad_() for t in inputs]
+    y = torch.linalg.solve(_rbf(ref[0], ref[3]) + ref[2] * torch.eye(14, dtype=F64), ref[1])
+    for g, w in zip(got, torch.autograd.grad(y.square().sum(), ref)):
+        torch.testing.assert_close(g.double(), w, rtol=2e-3 if dtype == torch.float32 else 1e-6, atol=1e-6)
+    if rank:                                         # factors that require grad, reused by a later call
+        factors = tuple(f.clone().requires_grad_() for f in info.factors)
+        X, b, mu, gamma = inputs
+        rbf_kernel_solve(X, b, mu, gamma=gamma, factors=factors).sum().backward()
+        assert fake_cuda.calls.count("nystrom_fit") == 1
+
+
+@pytest.mark.parametrize("mode", ["self", "explicit_alias", "asymmetric"])
+def test_rbf_kernel_matmul_exports_only_detached_tensors(fake_cuda, mode):
+    X, Om, gamma = _randn(9, 3, grad=True), _randn(9, 2, seed=1, grad=True), _leaf(0.3)
+    Xb = {"self": None, "explicit_alias": X, "asymmetric": _randn(9, 3, seed=2, grad=True)}[mode]
+    inputs = [X, Om, gamma] + ([Xb] if mode == "asymmetric" else [])
+    got = torch.autograd.grad(mt.rbf_kernel_matmul(X, Om, Xb, gamma=gamma).square().sum(), inputs)
+    assert fake_cuda.calls == ["kernel_matmul", "rbf_vjp"]
+    want = torch.autograd.grad(mt._rbf_matmul_torch(X, Om, X if Xb is None else Xb, gamma).square().sum(), inputs)
+    for g, w in zip(got, want):
+        torch.testing.assert_close(g, w)
+
+
+def test_spd_solve_with_a_kernel_operator_exports_only_detached_tensors(fake_cuda):
+    """spd_solve has no CUDA call of its own, but its operator can: here K(X, X) from the CUDA kernel."""
+    X, b, gamma = _randn(12, 3, grad=True), _randn(12, 2, seed=1, grad=True), _leaf(0.3)
+    x = spd_solve(lambda V, X, g: mt.rbf_kernel_matmul(X, V, gamma=g), b, mu=0.1, params=(X, gamma))
+    got = torch.autograd.grad(x.square().sum(), (X, b, gamma))
+    assert {"kernel_matmul", "rbf_vjp"} == set(fake_cuda.calls)
+    y = torch.linalg.solve(_rbf(X, gamma) + 0.1 * torch.eye(12, dtype=F64), b)
+    for g, w in zip(got, torch.autograd.grad(y.square().sum(), (X, b, gamma))):
+        torch.testing.assert_close(g, w, rtol=1e-6, atol=1e-8)
+
 
 @pytest.mark.parametrize("rank", [0, 8])
-def test_cuda_engine_call_matches_the_cpu_engine(monkeypatch, rank):
-    monkeypatch.setattr(mt, "_from_device_tensor", lambda v: v)
+def test_cuda_engine_call_matches_the_cpu_engine(rank):
     X, B = _randn(3, 30).mT, _randn(2, 30, seed=1).mT          # not row-major, so a conversion is needed
     Z = mt._torch_span_basis(_randn(30, 2, seed=2))
 
