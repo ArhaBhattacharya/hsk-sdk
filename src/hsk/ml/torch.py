@@ -49,6 +49,12 @@ def _col_major(t: torch.Tensor | None) -> torch.Tensor | None:
     return None if t is None else t.detach().mT.contiguous().mT
 
 
+def _call_cuda(fn, X: torch.Tensor, *args, **kwargs):
+    """Call an hsk_cuda function with the device of `X` current: PyTorch exports no tensors of other devices."""
+    with torch.cuda.device(X.device) if X.is_cuda else nullcontext():
+        return fn(X, *args, **kwargs)
+
+
 def _autocast_off(device: torch.device):
     dev = device.type if device.type in ("cuda", "cpu") else "cpu"
     if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
@@ -66,8 +72,8 @@ class RBFKernelMatmul(torch.autograd.Function):
         xa, omega = _row_major(X_A), _col_major(Omega)
         xb = None if self_kernel else _row_major(X_B)
         gamma_value = float(gamma.detach().item())
-        out = cuda.kernel_matmul(
-            xa, omega, xb, "rbf", gamma_value, int(k_tile),
+        out = _call_cuda(
+            cuda.kernel_matmul, xa, omega, xb, "rbf", gamma_value, int(k_tile),
             return_device=True, compute_dtype="float32" if xa.dtype == torch.float32 else "float64")
         ctx.cuda = cuda
         ctx.self_kernel = bool(self_kernel)
@@ -91,8 +97,8 @@ class RBFKernelMatmul(torch.autograd.Function):
         xa, omega, h = _row_major(xa), _col_major(omega), _col_major(grad_output)
         xb = None if ctx.self_kernel else _row_major(xb_saved)
         dtype = "float32" if xa.dtype == torch.float32 else "float64"
-        da, db, dom, dg = ctx.cuda.rbf_vjp(
-            xa, omega, h, xb, ctx.gamma_value, ctx.k_tile,
+        da, db, dom, dg = _call_cuda(
+            ctx.cuda.rbf_vjp, xa, omega, h, xb, ctx.gamma_value, ctx.k_tile,
             compute_dtype=dtype, return_device=True)
         da_t = _from_device_tensor(da)
         db_t = None if db is None else _from_device_tensor(db)
@@ -471,7 +477,7 @@ class _RbfPlan(_SolvePlan):
                 f = ny.implicit_nystrom_fit(X.numpy(), gamma=self.gamma, **fit)
                 self.factors = torch.from_numpy(np.array(f.U)), torch.from_numpy(np.array(f.Lambda))
             else:
-                U, Lam, _ = cuda.nystrom_fit(X, "rbf", self.gamma, return_device=True, **fit)
+                U, Lam, _ = _call_cuda(cuda.nystrom_fit, X, "rbf", self.gamma, return_device=True, **fit)
                 self.factors = _from_device_tensor(U), _from_device_tensor(Lam)
         self.fitted = True
         U, Lam = (None, None) if self.factors is None else (f.double() for f in self.factors)
@@ -483,8 +489,8 @@ class _RbfPlan(_SolvePlan):
                 x0=None if x0 is None else x0.numpy(), Z=None if Z is None else Z.numpy())
             return (torch.from_numpy(np.array(r.alpha)), r.iters, tuple(map(int, r.col_iters)),
                     tuple(map(float, r.col_rel_residual)), r.col_status)
-        alpha, iters, _, col_iters, col_rel, _, col_status = cuda.nystrom_pcg_batched(
-            X, "rbf", self.gamma, mu, B, U, Lam, self.tol, self.max_iters, self.k_tile,
+        alpha, iters, _, col_iters, col_rel, _, col_status = _call_cuda(
+            cuda.nystrom_pcg_batched, X, "rbf", self.gamma, mu, B, U, Lam, self.tol, self.max_iters, self.k_tile,
             return_device=True, x0=x0, Z=Z)
         return (_from_device_tensor(alpha), iters, tuple(map(int, col_iters)), tuple(map(float, col_rel)),
                 tuple(PcgStatus(int(s)) for s in col_status))

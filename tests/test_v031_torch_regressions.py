@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import io
 import pickle
+from contextlib import nullcontext
 
 import numpy as np
 import pytest
@@ -259,6 +260,7 @@ def fake_cuda(monkeypatch):
     fake = _FakeCuda()
     monkeypatch.setattr(engine, "_get_cuda_module", lambda: fake)
     monkeypatch.setattr(mt, "_from_device_tensor", lambda v: v)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())      # the tensors are on the CPU
     return fake
 
 

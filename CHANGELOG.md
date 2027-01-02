@@ -13,6 +13,9 @@ Solvers that start from earlier results, and linear solves that PyTorch can diff
 - C++: `hsk::warm_start`, and optional `X0` and `Z0` arguments on the PCG solvers.
 - Property tests with `hypothesis`, and `gradcheck` tests of every differentiable solve. `hypothesis` is now needed to run the test suite.
 
+### Fixed
+- **`rbf_kernel_matmul` on several GPUs:** tensors on a GPU other than the current one raised `BufferError` with recent PyTorch versions.
+
 ## [0.3.1] - 2027-01-01
 
 A bugfix release. Most of these bugs returned a wrong answer, or hid a failure, without an error.

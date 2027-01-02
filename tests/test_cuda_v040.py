@@ -191,6 +191,44 @@ def test_torch_kernel_solve_matches_cpu_and_uses_the_cuda_engine(monkeypatch):
     assert info.iters <= 2
 
 
+def test_torch_functions_work_on_a_gpu_that_is_not_current():
+    """PyTorch only exports tensors of the current device, so each engine call has to select theirs."""
+    torch = _torch_with_cuda()
+    from hsk.ml.torch import rbf_kernel_matmul, rbf_kernel_solve, spd_solve
+    if cuda.device_count() < 2 or torch.cuda.device_count() < 2:
+        pytest.skip("needs two GPUs")
+    gen = torch.Generator().manual_seed(2)
+    X0, Xb0, b0 = (torch.randn(n, k, dtype=torch.float64, generator=gen) for n, k in ((60, 3), (60, 3), (60, 2)))
+
+    def run(device):
+        X, Xb, b, mu, g = leaves = [t.clone().to(device).requires_grad_()
+                                    for t in (X0, Xb0, b0, *torch.tensor([0.1, 0.3], dtype=torch.float64))]
+        x, info = rbf_kernel_solve(X, b, mu, gamma=g, rank=10, return_info=True)
+        outs = [x, rbf_kernel_solve(X, b, mu, gamma=g, rank=0),
+                rbf_kernel_solve(X, b, mu, gamma=g, factors=info.factors, x0=0.5 * x, Z=x),
+                rbf_kernel_matmul(X, b, gamma=g), rbf_kernel_matmul(X, b, Xb, gamma=g),
+                spd_solve(lambda V, X, g: rbf_kernel_matmul(X, V, gamma=g), b, mu=mu, params=(X, g), rank=10)]
+        outs.append(rbf_kernel_matmul(X.float(), b.float(), gamma=g.float()))
+        grads = [torch.autograd.grad(y.double().square().sum(), leaves, allow_unused=True, retain_graph=True) for y in outs]
+        found = [t for t in (*outs, *info.factors, *sum(grads, ())) if t is not None]
+        assert all(t.device == torch.device(device) for t in found)
+        return [[t.detach().cpu() for t in (y, *g) if t is not None] for y, g in zip(outs, grads)]
+
+    before = torch.cuda.current_device()
+    try:
+        for current, other in ((0, 1), (1, 0)):
+            torch.cuda.set_device(current)
+            got, want = run(f"cuda:{other}"), run(f"cuda:{current}")
+            assert torch.cuda.current_device() == current
+            for one, two in zip(got, want):
+                rel = 1e-4 if one[0].dtype == torch.float32 else 1e-6
+                assert len(one) == len(two)
+                for a, b in zip(one, two):
+                    torch.testing.assert_close(a, b, rtol=rel, atol=rel * float(b.abs().max()))
+    finally:
+        torch.cuda.set_device(before)
+
+
 def test_torch_solve_failure_raises_on_cuda():
     torch = _torch_with_cuda()
     from hsk.ml.torch import SpdSolveError, rbf_kernel_solve

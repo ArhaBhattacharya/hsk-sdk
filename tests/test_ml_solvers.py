@@ -6,6 +6,7 @@ the real one.
 from __future__ import annotations
 
 import warnings
+from contextlib import contextmanager
 
 import numpy as np
 import pytest
@@ -327,17 +328,28 @@ class _FakeCuda:
     """Runs on the CPU, but takes tensors only the way hsk_cuda does: through a DLPack export.
 
     That matters for tensors that require grad. DLPack always refuses them, while ``Tensor.numpy()``
-    accepts them under no_grad, so a missing detach() is invisible on the CPU engine.
+    accepts them under no_grad, so a missing detach() is invisible on the CPU engine. PyTorch also
+    refuses tensors on a GPU other than the current one. The ``fake_cuda`` fixture tracks ``current``.
     """
 
-    def __init__(self):
-        self.calls = []
+    def __init__(self, current=None):
+        self.calls, self.current = [], current
+
+    @contextmanager
+    def select(self, device):
+        """Stands in for ``torch.cuda.device``."""
+        before, self.current = self.current, device
+        try:
+            yield
+        finally:
+            self.current = before
 
     def _import(self, name, **tensors):
         out = []
         for arg, t in tensors.items():
             assert t is None or not t.requires_grad, f"{name}: {arg} requires grad"
             if t is not None:
+                assert self.current in (None, t.device), f"{name}: the device of {arg} is not the current one"
                 assert (t if arg in ("X", "X_A", "X_B", "Lambda") else t.mT).is_contiguous(), f"{name}: {arg} layout"
             out.append(None if t is None else torch.from_dlpack(t.__dlpack__()))
         self.calls.append(name)
@@ -382,17 +394,19 @@ class _FakeCuda:
 
 @pytest.fixture
 def fake_cuda(monkeypatch):
-    """Every tensor claims to be on the GPU, so the public functions take their CUDA path."""
-    fake = _FakeCuda()
+    """Every tensor claims to be on a GPU that is not the current one; the public functions take their CUDA path."""
+    fake = _FakeCuda(current="another GPU")
     monkeypatch.setattr(engine, "_get_cuda_module", lambda: fake)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True), raising=False)
-    return fake
+    monkeypatch.setattr(torch.cuda, "device", fake.select)
+    yield fake
+    assert fake.current == "another GPU"             # the caller's choice is restored
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, F64])
 @pytest.mark.parametrize("leaves", [True, False])
 @pytest.mark.parametrize("rank", [0, 6])
-def test_rbf_kernel_solve_exports_only_detached_tensors(fake_cuda, rank, leaves, dtype):
+def test_rbf_kernel_solve_exports_detached_tensors_on_the_current_device(fake_cuda, rank, leaves, dtype):
     """Everything that can require grad does: leaves or results of other operations, and the start tensors."""
     inputs = [_randn(14, 3, grad=True), _randn(14, 2, seed=1, grad=True), _leaf(0.1), _leaf(0.3)]
     inputs = [t.detach().to(dtype).requires_grad_() for t in inputs]
@@ -414,7 +428,7 @@ def test_rbf_kernel_solve_exports_only_detached_tensors(fake_cuda, rank, leaves,
 
 
 @pytest.mark.parametrize("mode", ["self", "explicit_alias", "asymmetric"])
-def test_rbf_kernel_matmul_exports_only_detached_tensors(fake_cuda, mode):
+def test_rbf_kernel_matmul_exports_detached_tensors_on_the_current_device(fake_cuda, mode):
     X, Om, gamma = _randn(9, 3, grad=True), _randn(9, 2, seed=1, grad=True), _leaf(0.3)
     Xb = {"self": None, "explicit_alias": X, "asymmetric": _randn(9, 3, seed=2, grad=True)}[mode]
     inputs = [X, Om, gamma] + ([Xb] if mode == "asymmetric" else [])
@@ -425,7 +439,7 @@ def test_rbf_kernel_matmul_exports_only_detached_tensors(fake_cuda, mode):
         torch.testing.assert_close(g, w)
 
 
-def test_spd_solve_with_a_kernel_operator_exports_only_detached_tensors(fake_cuda):
+def test_spd_solve_with_a_kernel_operator_exports_detached_tensors_on_the_current_device(fake_cuda):
     """spd_solve has no CUDA call of its own, but its operator can: here K(X, X) from the CUDA kernel."""
     X, b, gamma = _randn(12, 3, grad=True), _randn(12, 2, seed=1, grad=True), _leaf(0.3)
     x = spd_solve(lambda V, X, g: mt.rbf_kernel_matmul(X, V, gamma=g), b, mu=0.1, params=(X, gamma))
