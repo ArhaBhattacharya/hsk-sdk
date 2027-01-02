@@ -106,6 +106,7 @@ hsk.rsvd_certified(
     compute_u=True,
     device="cpu",
     col_mean=None,
+    V_init=None,
 ) -> CertifiedSVDResult
 ```
 
@@ -126,6 +127,7 @@ Certified multi-pass randomized SVD via Block Krylov (or subspace iteration) wit
 * **method** : *{"krylov", "subspace"}, default="krylov"* â€” Block Krylov stacks all $q$ blocks; `"subspace"` keeps only the final block.
 * **test_matrix** : *{"gaussian", "rademacher", "hsk"}, default="gaussian"* â€” Initial test matrix distribution.
 * **init_sketch** : *StreamingSketch, optional* â€” Warm-start right singular subspace from an existing sketch.
+* **V_init** : *array_like of shape (n, r), optional* - Right basis to start from, such as the `V` of an earlier solve on a similar matrix. Cannot be combined with `init_sketch`. See the note below.
 * **shape** : *tuple of (int, int), optional* â€” Required for callable pairs and COO chunk iterables.
 * **compute_u** : *bool, default=True* â€” If `False`, skips the final $A V$ pass and returns `U=None` (recommended when only right singular vectors $V$ are needed).
 * **device** : *{"cpu", "cuda"}, default="cpu"* â€” Compute device.
@@ -137,6 +139,18 @@ Certified multi-pass randomized SVD via Block Krylov (or subspace iteration) wit
   * **S** : *ndarray of shape (k,)* â€” Descending singular values.
   * **V** : *ndarray of shape (n, k)* â€” Right singular vectors ($A \approx U \mathrm{diag}(S) V^\top$).
   * **certified_err** : *float* â€” HMT probabilistic upper bound on $\Vert{}(I - U U^\top) A\Vert{}_2$ (or $\Vert{}A(I - V V^\top)\Vert{}_2$ when `compute_u=False`).
+
+### Warm start
+
+```python
+res = hsk.rsvd_certified(A0, 32)
+res = hsk.rsvd_certified(A1, 32, power_iters=0, V_init=res.V)  # A1 is close to A0
+```
+
+The gain is in `power_iters`: from a good `V_init`, a smaller value reaches the accuracy of a cold solve with a larger one. With the same `power_iters` the cost is the same.
+
+* `V_init` is not trusted. Its leading `rank` columns, made orthonormal, share the block with `max(oversample, 4)` fresh random columns, so a stale, zero, or rank-deficient basis cannot confine the search. A bad basis can still cost some accuracy compared with a cold solve, because the block then has fewer random columns than a cold one.
+* `certified_err` remains a bound on the error. A hash of `V_init` is mixed into the seeds of the random columns and of the certificate probes, so a `V_init` built from the solver's own random numbers does not line up with either.
 
 ---
 

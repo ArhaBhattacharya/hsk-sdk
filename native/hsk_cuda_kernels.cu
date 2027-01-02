@@ -722,7 +722,7 @@ PcgAdapterResult nystrom_pcg(const void* x, int n, int d, const void* rhs,
                              int num_rhs, double gamma, double lambda,
                              const HskNystromFactorsDevice* factors, double tol,
                              int max_iters, int k_tile, int kernel_type, void* stream,
-                             int device_id) {
+                             int device_id, const void* x0, const void* basis, int basis_cols) {
     if (device_id < 0) HSK_CUDA_CHECK(cudaGetDevice(&device_id));
     ScopedDevice dev(device_id);
     const cudaStream_t cuda_stream = as_stream(stream);
@@ -756,7 +756,8 @@ PcgAdapterResult nystrom_pcg(const void* x, int n, int d, const void* rhs,
     PcgResult result = nystrom_pcg_solve_batched(static_cast<KernelType>(kernel_type),
         static_cast<const double*>(x), n, d, gamma, lambda, static_cast<const double*>(rhs),
         num_rhs, alpha.get(), factors ? &borrowed : nullptr, tol, max_iters, k_tile,
-        cuda_stream, static_cast<CudaContext*>(cuda_context_for_device(device_id)), &workspace);
+        cuda_stream, static_cast<CudaContext*>(cuda_context_for_device(device_id)), &workspace,
+        static_cast<const double*>(x0), static_cast<const double*>(basis), basis_cols);
     sync_guard.sync();
     const std::int64_t shape[2] = {n, num_rhs};
     const std::int64_t strides[2] = {1, n};
@@ -779,9 +780,9 @@ PcgAdapterResult nystrom_pcg_batched(const void* x, int n, int d, const void* rh
                                      int num_rhs, double gamma, double lambda,
                                      const HskNystromFactorsDevice* factors, double tol,
                                      int max_iters, int k_tile, int kernel_type, void* stream,
-                                     int device_id) {
+                                     int device_id, const void* x0, const void* basis, int basis_cols) {
     return nystrom_pcg(x, n, d, rhs, num_rhs, gamma, lambda, factors, tol,
-                       max_iters, k_tile, kernel_type, stream, device_id);
+                       max_iters, k_tile, kernel_type, stream, device_id, x0, basis, basis_cols);
 }
 
 namespace {
@@ -905,11 +906,30 @@ RbfVjpResultDevice rbf_vjp(const void* xa, int m, const void* xb, int n, int d,
     }
 }
 
+namespace {
+
+// Uploads the warm-start basis and points the config at it. The caller keeps the returned buffer alive.
+DeviceBuf<double> attach_seed(BlockKrylovConfig& config, int n, const double* seed_v, int seed_cols) {
+    DeviceBuf<double> d_seed;
+    if (seed_cols < 0 || (seed_cols > 0 && !seed_v))
+        throw std::invalid_argument("block_krylov: invalid warm-start basis");
+    if (seed_cols == 0) return d_seed;
+    d_seed.alloc(mul_size_t(static_cast<std::size_t>(n), static_cast<std::size_t>(seed_cols)));
+    // Synchronous: the solver reads it on a stream of its own.
+    HSK_CUDA_CHECK(cudaMemcpy(d_seed.get(), seed_v, sizeof(double) * d_seed.size(), cudaMemcpyHostToDevice));
+    config.d_seed_V = d_seed.get();
+    config.seed_cols = seed_cols;
+    return d_seed;
+}
+
+}  // namespace
+
 HskSvdResultDevice pipelined_block_krylov_stream(int m, int n, int tile_rows,
                                                 const DenseTileCallback& fill, int rank,
                                                 int oversample, int power_iters,
                                                 std::uint64_t seed, bool compute_u,
-                                                void* stream, bool use_krylov) {
+                                                void* stream, bool use_krylov,
+                                                const double* seed_v, int seed_cols) {
     int device_id = 0;
     HSK_CUDA_CHECK(cudaGetDevice(&device_id));
     BlockKrylovConfig config;
@@ -919,6 +939,7 @@ HskSvdResultDevice pipelined_block_krylov_stream(int m, int n, int tile_rows,
     config.use_krylov = use_krylov;
     config.compute_U = compute_u;
     config.seed = seed;
+    const DeviceBuf<double> d_seed = attach_seed(config, n, seed_v, seed_cols);
     SvdResultGpu result = pipelined_block_krylov_svd(m, n, tile_rows, fill, config,
         static_cast<CudaContext*>(cuda_context_for_device(device_id)));
     const std::int64_t u_shape[2] = {result.m, result.k};
@@ -951,7 +972,8 @@ HskSvdResultDevice pipelined_block_krylov_csr(int m, int n, const std::int32_t* 
                                               int rank, int oversample, int power_iters,
                                               std::uint64_t seed, bool compute_u, int tile_rows,
                                               void* stream, bool use_krylov,
-                                              const double* col_mean) {
+                                              const double* col_mean,
+                                              const double* seed_v, int seed_cols) {
     if (m < 1 || n < 1 || tile_rows < 1 || !indptr)
         throw std::invalid_argument("pipelined_block_krylov_csr: invalid dimensions or indptr");
     const int total_nnz = indptr[m];
@@ -968,6 +990,7 @@ HskSvdResultDevice pipelined_block_krylov_csr(int m, int n, const std::int32_t* 
     config.use_krylov = use_krylov;
     config.compute_U = compute_u;
     config.seed = seed;
+    const DeviceBuf<double> d_seed = attach_seed(config, n, seed_v, seed_cols);
     SvdResultGpu result = pipelined_block_krylov_svd(
         tiles, config, static_cast<CudaContext*>(cuda_context_for_device(device_id)), col_mean);
     const std::int64_t u_shape[2] = {result.m, result.k};

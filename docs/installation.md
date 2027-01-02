@@ -1,6 +1,6 @@
 # Installation
 
-Install the **`hsk`** Python SDK (`v0.3.1`, Python `>= 3.11`) or standalone **DuckDB `2.0.x` LTS** extension for streaming matrix sketching and certified randomized SVD.
+Install the **`hsk`** Python SDK (`v0.4.0`, Python `>= 3.11`) or standalone **DuckDB `2.0.x` LTS** extension for streaming matrix sketching and certified randomized SVD.
 
 > [!NOTE]
 > The distribution name for `pip` is **`hsk-sdk`**, while the Python import name is **`hsk`**. Prebuilt wheel users do **not** need Eigen or a C++ compiler installed.
@@ -33,7 +33,7 @@ Windows x64 SIMD wheels use `clang-cl`. Experimental Windows ARM64 wheels are bu
 Prebuilt Linux GPU wheels (`hsk_cuda` alongside `hsk_native`) target **`manylinux_2_34_x86_64`** (`x86_64` Linux, `glibc >= 2.34`), CPython **`cp311`–`cp315`** (GIL-enabled), and CUDA architectures **`sm_75` (T4)**, **`sm_80` (A100)**, **`sm_86` (A10G / RTX 30xx)**, and **`sm_89` (L4 / RTX 40xx)**.
 
 > [!IMPORTANT]
-> Prebuilt Linux CUDA wheels are hosted on the **[v0.3.1 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.3.1)**, **not on PyPI**. Running `pip install hsk-sdk` from PyPI installs the CPU-only wheel.
+> Prebuilt Linux CUDA wheels are hosted on the **[v0.4.0 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.4.0)**, **not on PyPI**. Running `pip install hsk-sdk` from PyPI installs the CPU-only wheel.
 
 #### Google Colab / Kaggle (GPU runtime)
 
@@ -45,12 +45,12 @@ import sys
 tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
 assert tag in {"cp311", "cp312", "cp313", "cp314", "cp315"}, f"Unsupported Python: {sys.version}"
 wheel_url = (
-    f"https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.3.1/"
-    f"hsk_sdk-0.3.1-{tag}-{tag}-manylinux_2_34_x86_64.whl"
+    f"https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.4.0/"
+    f"hsk_sdk-0.4.0-{tag}-{tag}-manylinux_2_34_x86_64.whl"
 )
 
 %pip install {wheel_url}
-# If the CPU wheel (hsk-sdk==0.3.1) from PyPI was already installed, use --force-reinstall:
+# If the CPU wheel (hsk-sdk==0.4.0) from PyPI was already installed, use --force-reinstall:
 # %pip install --force-reinstall --no-deps {wheel_url}
 ```
 
@@ -60,10 +60,10 @@ wheel_url = (
 
 ```bash
 # Example for Python 3.12 (replace both cp312 tags with cp311–cp315 to match your interpreter)
-python -m pip install https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.3.1/hsk_sdk-0.3.1-cp312-cp312-manylinux_2_34_x86_64.whl
+python -m pip install https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.4.0/hsk_sdk-0.4.0-cp312-cp312-manylinux_2_34_x86_64.whl
 
-# If the CPU wheel (hsk-sdk==0.3.1) from PyPI was already installed:
-python -m pip install --force-reinstall --no-deps https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.3.1/hsk_sdk-0.3.1-cp312-cp312-manylinux_2_34_x86_64.whl
+# If the CPU wheel (hsk-sdk==0.4.0) from PyPI was already installed:
+python -m pip install --force-reinstall --no-deps https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.4.0/hsk_sdk-0.4.0-cp312-cp312-manylinux_2_34_x86_64.whl
 ```
 
 #### CUDA 12 vs. CUDA 13 runtime requirements
@@ -116,8 +116,8 @@ See **[Core API Reference](api_core.md)** (`StreamingSketch`, `RollingFactorStre
 <details>
 <summary><strong>Wheel filename reference, GitHub Release URLs &amp; offline installation</strong></summary>
 
-#### Supported wheel tags (`v0.3.1`)
-Prebuilt wheels follow the format `hsk_sdk-0.3.1-<py>-<py>-<platform>.whl`:
+#### Supported wheel tags (`v0.4.0`)
+Prebuilt wheels follow the format `hsk_sdk-0.4.0-<py>-<py>-<platform>.whl`:
 
 | System | Platform tag | Supported Python tags (GIL-enabled) |
 |---|---|---|
@@ -131,18 +131,18 @@ Prebuilt wheels follow the format `hsk_sdk-0.3.1-<py>-<py>-<platform>.whl`:
 *Notes:*
 - *Python 3.9 and 3.10 are retired in `v0.3.0` (`requires-python = ">=3.11"`).*
 - *Free-threaded CPython builds (`cp314t`, `cp315t`) are intentionally skipped because `hsk_native` is explicitly GIL-requiring (`StreamingSketch` is not thread-safe for concurrent mutation).*
-- *CPU wheels are hosted on PyPI; Linux CUDA wheels (`manylinux_2_34_x86_64`) are hosted on the [v0.3.1 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.3.1).*
+- *CPU wheels are hosted on PyPI; Linux CUDA wheels (`manylinux_2_34_x86_64`) are hosted on the [v0.4.0 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.4.0).*
 - *On Alpine/`musl` Linux, Intel Macs, or PyPy, [build from source](#build-python-sdk-from-source).*
 
 #### Installing from a GitHub Release or local wheelhouse
-If installing a Linux CUDA wheel directly from the [v0.3.1 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.3.1) or a CPU wheel from a local download (examples for Python 3.12):
+If installing a Linux CUDA wheel directly from the [v0.4.0 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.4.0) or a CPU wheel from a local download (examples for Python 3.12):
 
 ```bash
-# Linux CUDA (x86_64, glibc >= 2.34) — hosted on the v0.3.1 GitHub Release
-python -m pip install https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.3.1/hsk_sdk-0.3.1-cp312-cp312-manylinux_2_34_x86_64.whl
+# Linux CUDA (x86_64, glibc >= 2.34) — hosted on the v0.4.0 GitHub Release
+python -m pip install https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.4.0/hsk_sdk-0.4.0-cp312-cp312-manylinux_2_34_x86_64.whl
 
 # Local CPU wheel download example (Windows x64 — CPU wheels are hosted on PyPI)
-python -m pip install ./hsk_sdk-0.3.1-cp312-cp312-win_amd64.whl
+python -m pip install ./hsk_sdk-0.4.0-cp312-cp312-win_amd64.whl
 ```
 
 To let `pip` pick the matching wheel from a local directory (ensure `numpy>=1.23` and `scipy>=1.9` are already installed or present in `./wheelhouse`):
@@ -170,7 +170,7 @@ Confirm that the compiled C++ backend loaded (rather than the pure-Python fallba
 import numpy as np
 import hsk
 
-print("Version:", hsk.__version__, "| Backend:", hsk.BACKEND)  # Must print: 0.3.1 | native
+print("Version:", hsk.__version__, "| Backend:", hsk.BACKEND)  # Must print: 0.4.0 | native
 
 rng = np.random.default_rng(0)
 A = rng.standard_normal((2000, 20)) @ rng.standard_normal((20, 1500))  # exact rank 20
@@ -190,22 +190,22 @@ If `hsk.BACKEND` prints `numpy`, the native module failed to import—see [Troub
 
 ### 1. Download and rename
 
-Standalone extension binaries are attached to the [v0.3.1 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.3.1). Because DuckDB derives the C API entrypoint symbol (`hsk_init_c_api`) from the **filename**, the downloaded asset **must be renamed to `hsk.duckdb_extension`**:
+Standalone extension binaries are attached to the [v0.4.0 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.4.0). Because DuckDB derives the C API entrypoint symbol (`hsk_init_c_api`) from the **filename**, the downloaded asset **must be renamed to `hsk.duckdb_extension`**:
 
 ```powershell
 # Windows (64-bit x64 -> windows_amd64)
-Invoke-WebRequest -Uri "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.3.1/hsk-Windows.duckdb_extension" -OutFile hsk.duckdb_extension
+Invoke-WebRequest -Uri "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.4.0/hsk-Windows.duckdb_extension" -OutFile hsk.duckdb_extension
 ```
 
 ```bash
 # Linux (x86_64 -> linux_amd64)
-curl -fL "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.3.1/hsk-Linux.duckdb_extension" -o hsk.duckdb_extension
+curl -fL "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.4.0/hsk-Linux.duckdb_extension" -o hsk.duckdb_extension
 
 # Linux (ARM64 -> linux_arm64)
-curl -fL "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.3.1/hsk-Linux-arm64.duckdb_extension" -o hsk.duckdb_extension
+curl -fL "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.4.0/hsk-Linux-arm64.duckdb_extension" -o hsk.duckdb_extension
 
 # macOS (Apple Silicon -> osx_arm64)
-curl -fL "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.3.1/hsk-macOS.duckdb_extension" -o hsk.duckdb_extension
+curl -fL "https://github.com/ArhaBhattacharya/hsk-sdk/releases/download/v0.4.0/hsk-macOS.duckdb_extension" -o hsk.duckdb_extension
 ```
 
 ### 2. Load and verify
@@ -316,7 +316,7 @@ CMAKE_ARGS="-DHSK_EIGEN_INCLUDE_DIR=/path/to/eigen" python -m pip wheel . --no-b
 
 ### Build standalone DuckDB `2.0.x` LTS extension from source
 
-Because `v0.3.1` targets DuckDB's **Stable C Extension API v1** (`native/duckdb_c_api/duckdb_extension.h`), building `hsk.duckdb_extension` takes **seconds** and requires **no DuckDB repository checkout**:
+Because `v0.4.0` targets DuckDB's **Stable C Extension API v1** (`native/duckdb_c_api/duckdb_extension.h`), building `hsk.duckdb_extension` takes **seconds** and requires **no DuckDB repository checkout**:
 
 ```bash
 cmake -S . -B build-ext -DCMAKE_BUILD_TYPE=Release -DHSK_BUILD_DUCKDB_EXTENSION=ON
@@ -337,7 +337,7 @@ cmake --build build-ext --config Release --target duckdb_hsk --parallel 4
 | `pip show hsk` returns *not found* | The package name is `hsk-sdk`, not `hsk`, or `pip` points to a different Python environment. Run `python -m pip show -f hsk-sdk`. |
 | `No matching distribution found` / `not a supported wheel` | Check that you are running **CPython 3.11–3.15** (standard GIL-enabled interpreter, not free-threaded `3.14t`/`3.15t` or EOL Python 3.9/3.10) and upgrade `pip` (`python -m pip install --upgrade pip`). For Linux CUDA wheels (`manylinux_2_34_x86_64`), also verify `x86_64` Linux with `glibc >= 2.34`. |
 | `hsk.BACKEND` prints `numpy` | The C++ extension failed to load and fell back to pure Python. Run `import hsk.hsk_native` to inspect the import error, or set `HSK_BACKEND=native` before importing to raise a hard error. |
-| ``RuntimeError: device='cuda' requested, but the CUDA extension `hsk_cuda` is not installed`` | Either the CPU-only PyPI wheel (`pip install hsk-sdk`) is installed instead of the `manylinux_2_34_x86_64` wheel from the [v0.3.1 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.3.1) (reinstall with `--force-reinstall --no-deps <wheel_url>`), or `hsk.hsk_cuda` failed to resolve CUDA 12 shared libraries on a CUDA 13 host—install `nvidia-cuda-runtime-cu12 nvidia-cublas-cu12 nvidia-cusparse-cu12 nvidia-cusolver-cu12`. |
+| ``RuntimeError: device='cuda' requested, but the CUDA extension `hsk_cuda` is not installed`` | Either the CPU-only PyPI wheel (`pip install hsk-sdk`) is installed instead of the `manylinux_2_34_x86_64` wheel from the [v0.4.0 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.4.0) (reinstall with `--force-reinstall --no-deps <wheel_url>`), or `hsk.hsk_cuda` failed to resolve CUDA 12 shared libraries on a CUDA 13 host—install `nvidia-cuda-runtime-cu12 nvidia-cublas-cu12 nvidia-cusparse-cu12 nvidia-cusolver-cu12`. |
 | `ImportError: libcudart.so.12: cannot open shared object file` (or `libcublas.so.12` / `libcusparse.so.12` / `libcusolver.so.11`) | On CUDA 13 hosts (e.g., Google Colab) without system CUDA 12 runtime libs, install `nvidia-cuda-runtime-cu12 nvidia-cublas-cu12 nvidia-cusparse-cu12 nvidia-cusolver-cu12` and trigger a `device="cuda"` call (e.g., `hsk.rsvd_certified(..., device="cuda")` or `hsk.StreamingSketch(..., device="cuda")`) before running `from hsk import hsk_cuda` directly so `hsk` preloads the `.so` files with `RTLD_GLOBAL`. |
 | `RuntimeError: HSK CUDA error ...` (e.g., `no CUDA-capable device is detected`) | Attach an NVIDIA GPU runtime (Colab/Kaggle GPU) with a CUDA 12+-compatible driver and `sm_75`+ architecture (`T4`, `A100`, `A10G`, `L4`, `RTX 30xx/40xx`) for prebuilt wheels, or build from source with `-DCMAKE_CUDA_ARCHITECTURES=<arch>`. |
 | Extension refuses to load as *unsigned* | Initialize DuckDB with `config={"allow_unsigned_extensions": "true"}` or launch the CLI with `duckdb -unsigned`. |
@@ -355,7 +355,7 @@ cmake --build build-ext --config Release --target duckdb_hsk --parallel 4
 
 ---
 
-## Release & Platform Support Matrix (`v0.3.1`)
+## Release & Platform Support Matrix (`v0.4.0`)
 
 `.github/workflows/release.yml` builds, tests, and cross-verifies Python wheels, portable `manylinux_2_28` static DuckDB `2.0.x` LTS extensions, and cross-OS `HSK2` round-trips, publishing release wheels to PyPI via Trusted Publishing on published GitHub Releases:
 

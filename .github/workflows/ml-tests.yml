@@ -7,6 +7,8 @@ on:
       - "pyproject.toml"
       - "native/**"
       - "src/hsk/ml/**"
+      - "src/hsk/engine.py"
+      - "src/hsk/nystrom.py"
       - "tests/test_ml_*.py"
       - "tests/test_v031_torch_regressions.py"
       - ".github/workflows/ml-tests.yml"
@@ -16,6 +18,8 @@ on:
       - "pyproject.toml"
       - "native/**"
       - "src/hsk/ml/**"
+      - "src/hsk/engine.py"
+      - "src/hsk/nystrom.py"
       - "tests/test_ml_*.py"
       - "tests/test_v031_torch_regressions.py"
       - ".github/workflows/ml-tests.yml"
@@ -43,7 +47,7 @@ jobs:
       - name: Install build and core dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "scikit-build-core>=0.10" "nanobind>=3.1" "numpy>=1.23" "scipy>=1.9" "pytest>=7"
+          python -m pip install "scikit-build-core>=0.10" "nanobind>=3.1" "numpy>=1.23" "scipy>=1.9" "pytest>=7" "hypothesis>=6"
 
       - name: Build and install hsk wheel (native)
         env:
@@ -62,7 +66,7 @@ jobs:
         run: |
           python -m pytest -v -rs --junitxml=/tmp/ml-junit.xml \
             tests/test_ml_sklearn.py tests/test_ml_torch.py tests/test_ml_connectors.py \
-            tests/test_v031_torch_regressions.py
+            tests/test_ml_solvers.py tests/test_v031_torch_regressions.py
           python - <<'PY'
           import xml.etree.ElementTree as ET
 

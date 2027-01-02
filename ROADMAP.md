@@ -12,6 +12,13 @@ Where `hsk-sdk` is heading, in priority order, along with what is deliberately n
 
 ---
 
+## Shipped in v0.4.0
+
+- **Recycled PCG:** `x0` and a recycled basis `Z` for sequences of related systems, accepted only if they lower the true residual.
+- **Differentiable solves:** `hsk.ml.spd_solve` and `hsk.ml.rbf_kernel_solve`, with gradients from an adjoint solve that reuses the preconditioner and the residual test.
+- **Warm-started certified SVD:** `rsvd_certified(V_init=...)`, with fresh random columns and certificate probes independent of the starting basis.
+- **Property and gradient tests** across the native, NumPy, and CUDA backends. See [CHANGELOG.md](CHANGELOG.md).
+
 ## Shipped in v0.3.1
 
 - Bugfix release: certificate probes independent of the test matrix for every seed, row and token IDs tracked across `merge` and `unlearn`, PCG convergence decided on the true residual, and atomic rejection of non-finite input. See [CHANGELOG.md](CHANGELOG.md).
@@ -63,13 +70,14 @@ Where `hsk-sdk` is heading, in priority order, along with what is deliberately n
 
 ---
 
-## Next: v0.3.1 / v0.4.0
+## Next: v0.4.1 / v0.5.0
 
+- `TallSkinnyStream`.
+- General matrix-free operators (`hsk_operator_v1`).
 - Unify backend capability reporting and routing policy.
 - Drive workspace and tile sizing from memory budgets.
-- Build a unified cross-backend numerical and gradient property-test suite.
 - Simplify the batch versus streaming sklearn estimator lifecycle.
-- Continue remaining roadmap work on general matrix-free NLA operators, `TallSkinnyStream`, and optional `hsk.ml.jax`.
+- Optional `hsk.ml.jax`.
 
 ---
 

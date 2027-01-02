@@ -119,6 +119,7 @@ Parameter checking and `RollingFactorStream` creation occur on the first `partia
 * **`HSKSparseIterableDataset(csr_stream, V_proj, mean=None, dtype=torch.float32, *, batch_size=None)`**: Multi-worker-safe `IterableDataset` projecting SciPy CSR chunks via $V_{\text{proj}}$ without densifying.
 * **`build_warmstart_projection(V, mean=None, freeze=False) -> nn.Linear`**: Constructs a linear layer computing $(x - \mu) V$.
 * **`rbf_kernel_matmul(X_A, Omega, X_B=None, *, gamma=0.05, k_tile=1024)`**: Differentiable CPU/CUDA RBF kernel product with PyTorch autograd. CUDA tensors use `hsk_cuda`, which supports first-order gradients only: a double backward raises `RuntimeError`, and kernel errors, including out-of-memory, reach the caller. CPU tensors, and CUDA tensors when `hsk_cuda` is not installed, use plain PyTorch in tiles of at most `k_tile` by `k_tile` (`k_tile` must be at least 1).
+* **`spd_solve`** and **`rbf_kernel_solve`**: Differentiable linear solves, described below.
 * **`TorchSparseStackActivationSketch(in_features, sketch_size=1024, zeta=4, seed=42, device="cuda", dtype=torch.float64)`**: Supports `.update(x, scale=1.0, token_offset=None, check_finite=True)`, `.unlearn(x, token_offset=...)`, `.merge()`, `.clear()`, `.gram()`, `.state_dict()`, and `.load_state_dict()`. Its `_version` advances on mutation, `.get_whitener()` provides a cached thin whitener, and the default FP64 accumulator supports safer cancellation.
   * **Token IDs:** row `i` of a batch gets the global ID `token_offset + i`, and its hashes depend only on that ID and the seed. The sketch therefore does not depend on batch size or device. By default the offset continues after the highest ID used so far.
   * `unlearn` (and `update` with a negative `scale`) needs the `token_offset` the tokens were added with. Adding an ID twice, removing one that is not held, and merging sketches that share an ID raise `ValueError`, so give each worker its own range.
@@ -127,6 +128,41 @@ Parameter checking and `RollingFactorStream` creation occur on the first `partia
 * `HSKSparseIterableDataset(..., batch_size=None)` yields a full projected chunk tensor. When `batch_size` is set, row indices are sharded across workers. Projection uses FP32.
 
 The Qwen2.5 32B/72B RHT plus 4-bit EoRA calibration recipe uses `s=1024`, `abits=4`, and `g=64`. The measured WT-2 perplexities were 5.1705 and 8.3515, and GSM8K TF-Acc (200) was 84.55% and 80.49%, respectively. Evaluation used simulated BF16.
+
+### `spd_solve` and `rbf_kernel_solve`
+
+```python
+hsk.ml.spd_solve(
+    A, b, *, mu=0.0, params=(), x0=None, Z=None, factors=None, rank=64, oversample=16,
+    tol=None, max_iters=1000, seed=42, on_failure="raise", return_info=False,
+)
+hsk.ml.rbf_kernel_solve(
+    X, b, mu, *, gamma=0.05, x0=None, Z=None, factors=None, rank=64, oversample=16,
+    tol=None, max_iters=1000, k_tile=1024, seed=42, on_failure="raise", return_info=False,
+)
+```
+
+`spd_solve` solves `(A + mu I) x = b`, and `rbf_kernel_solve` solves `(K + mu I) x = b` with `K_ij = exp(-gamma ||X_i - X_j||^2)`, by Nystrom-preconditioned CG. `b` has shape `(n,)` or `(n, num_rhs)`. Both support first-order PyTorch gradients.
+
+```python
+# A is a tensor, or a callable that multiplies by a symmetric operator.
+def operator(V, F, d):
+    return F @ (F.mT @ V) + d[:, None] * V
+
+x = hsk.ml.spd_solve(operator, b, mu=mu, params=(F, d))
+x.square().sum().backward()          # gradients of b, mu, F and d
+
+x = hsk.ml.rbf_kernel_solve(X, y, mu, gamma=gamma)  # gradients of X, y, mu and gamma
+```
+
+* **Gradients** come from one more solve, `(A + mu I) y = grad`, not from differentiating the CG iterations. It reuses the preconditioner of the forward solve and must meet the same `tol`. The sketch only speeds up both solves. It adds no bias to `x` or to the gradients, unlike using the Nystrom approximation in place of `A`. A double backward raises `RuntimeError`.
+* **Accuracy:** a solve succeeds only if the residual recomputed from the operator, relative to the right-hand side, is at most `tol`: by default `1e-10` in `float64` and `1e-5` in `float32`. The error of `x` can be larger by the condition number of `A + mu I`. Use `float64` and a smaller `tol` for `gradcheck`.
+* **Failure:** if a solve stops short of `tol`, `SpdSolveError` is raised, from `backward()` too. Its `info` holds the status, iterations, and residual. `on_failure="warn"` warns and returns the best result instead.
+* **Input matrix:** `A + mu I` must be symmetric positive definite. An asymmetric or non-finite `A` raises `ValueError`, and so does an indefinite one when the preconditioner's projection shows it. An indefinite matrix that escapes that test either fails in CG or still gives a solution with a residual within `tol`. For a dense `A`, the gradient is symmetric.
+* **Callable `A`:** called as `A(V, *params)` with `V` of shape `(n, k)`. Tensors that need gradients must be passed through `params`; one used through a closure raises `ValueError` rather than losing its gradient.
+* **Devices:** `rbf_kernel_solve` uses the native CPU engine, or `hsk_cuda` for CUDA tensors, and never stores `K`. It always works in `float64` and converts `float32` inputs and results. `spd_solve` runs in PyTorch on the device and in the dtype of `b`.
+* **Speed:** `rank` is the preconditioner rank, and 0 turns it off. `x0` and `Z` start the solve as in `hsk.nystrom_pcg_solve`; `Z` also starts the backward solve. `factors=info.factors` reuses the preconditioner of an earlier call.
+* With `return_info=True` the result is `(x, SpdSolveInfo)`, with fields `status`, `iters`, `rel_residual`, `col_status`, `col_iters`, `col_rel_residual`, and `factors`.
 
 ---
 

@@ -29,7 +29,7 @@ python -m pip install "hsk-sdk[ml]"          # + sklearn, torch, arrow adapters
 
 Prebuilt wheels for CPython `3.11–3.15` on Linux `x86_64`/`aarch64`, Windows `x64`, and macOS Apple Silicon. No C++ compiler needed.
 
-PyPI distributes CPU wheels; prebuilt Linux CUDA wheels (`manylinux_2_34_x86_64`) are hosted on the [v0.3.1 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.3.1) — see **[Linux CUDA Wheels](docs/installation.md#linux-cuda-wheels-optional-gpu-acceleration)**.
+PyPI distributes CPU wheels; prebuilt Linux CUDA wheels (`manylinux_2_34_x86_64`) are hosted on the [v0.4.0 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.4.0) — see **[Linux CUDA Wheels](docs/installation.md#linux-cuda-wheels-optional-gpu-acceleration)**.
 
 ## Python quickstart
 
@@ -88,18 +88,23 @@ hsk.adaptive_rsvd(A, rel_tol, max_rank, ...)
 hsk.implicit_nystrom_fit(X, kernel="rbf", ...)
 hsk.nystrom_pcg_solve(X, b, lam, ...)  # PcgStatus in result
 hsk.implicit_kernel_predict(X_test, X_train, alpha, ...)
+hsk.RecycledSubspace(max_rank=8)       # earlier solutions, for Z= of the next PCG solve
+
+hsk.ml.spd_solve(A, b, mu=mu, ...)            # differentiable, needs [torch]
+hsk.ml.rbf_kernel_solve(X, b, mu, gamma=...)  # differentiable, needs [torch]
 ```
 
 **Key notes:**
 - **`finalize(k)` returns $V$ ($n \times k$), not $V^\top$.** Reconstruct as `U @ np.diag(S) @ V.T`.
 - **Zero-copy input ingestion:** COO (`int32`/`int64` + `float32`/`float64`), CSR (SciPy), dense (C/Fortran order), and dense sub-blocks via `update_dense_block`.
 - **Status & threading:** `hsk.PcgStatus` reports PCG outcomes; `hsk.set_num_threads()` / `hsk.get_num_threads()` control native CPU worker count.
+- **Warm starts:** `rsvd_certified(V_init=...)` and the PCG solvers (`x0=`, `Z=`) start from earlier results. They are checked, not trusted: a stale start cannot weaken the certificate or raise the starting residual.
 - **ML & CUDA:** `hsk.ml.rbf_kernel_matmul` exposes RBF products, and sparse CUDA `HSKPCA` is available through `hsk.ml`.
 - **Error guarantees:** Bad input raises before any state mutation (`ValueError`, `IndexError`); malformed HSK2 or legacy HSK1 headers → `ValueError`; payload checksum mismatch → `RuntimeError`.
 
 ## DuckDB extension (`2.0.x` LTS)
 
-Built against **DuckDB `2.0.x` LTS** (CI-verified on `duckdb==2.0.1`) via the ABI-stable **Stable C Extension API v1**. Prebuilt binaries for Windows, Linux, and macOS are attached to the [v0.3.1 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.3.1). See **[Installation Guide — DuckDB section](docs/installation.md#duckdb-extension-20x-lts)** for download, rename, and loading instructions.
+Built against **DuckDB `2.0.x` LTS** (CI-verified on `duckdb==2.0.1`) via the ABI-stable **Stable C Extension API v1**. Prebuilt binaries for Windows, Linux, and macOS are attached to the [v0.4.0 GitHub Release](https://github.com/ArhaBhattacharya/hsk-sdk/releases/tag/v0.4.0). See **[Installation Guide — DuckDB section](docs/installation.md#duckdb-extension-20x-lts)** for download, rename, and loading instructions.
 
 ```sql
 LOAD '/path/to/hsk.duckdb_extension';
@@ -168,8 +173,10 @@ docs/api_ml.md                        optional ML adapters & connectors (sklearn
 docs/api_duckdb.md                    DuckDB 2.0.x LTS Stable C API v1 SQL function reference
 scripts/check_docs_api.py             public Python API documentation consistency gate
 tests/test_core_priorities.py         core regression suite
+tests/test_v040_solvers.py            property tests: recycled PCG, warm-started SVD, v0.3.1 parity
+tests/test_ml_solvers.py              gradient tests of the differentiable solves
 CMakeLists.txt                        SDK, Python module, optional CUDA & standalone DuckDB targets
-pyproject.toml                        scikit-build-core wheel configuration (v0.3.1, Python >= 3.11)
+pyproject.toml                        scikit-build-core wheel configuration (v0.4.0, Python >= 3.11)
 ```
 
 ## License

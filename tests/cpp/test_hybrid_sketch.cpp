@@ -929,6 +929,44 @@ int main() {
     HSK_CHECK(hsk::residual_norm_estimate(MatrixXd(0, 5), MatrixXd(0, 0)) == 0.0);
   }
 
+  {
+    // v0.4.0 warm start: V_init never confines the search, and never touches the certificate probes.
+    const auto op_norm = [](const MatrixXd& M) { return Eigen::JacobiSVD<MatrixXd>(M).singularValues()(0); };
+    const Index n = 40, r = 5;
+    MatrixXd V(n, 20), U(60, 20);
+    hsk::detail::fill_gaussian_splitmix64(V.data(), static_cast<std::size_t>(V.size()), 501);
+    hsk::detail::fill_gaussian_splitmix64(U.data(), static_cast<std::size_t>(U.size()), 502);
+    V = hsk::detail::orth(V);
+    U = hsk::detail::orth(U);
+    hsk::VectorXd s = hsk::VectorXd::Constant(20, 1e-3);
+    s.head(r) = hsk::VectorXd::LinSpaced(r, 9.0, 5.0);
+    const MatrixXd A = U * s.asDiagonal() * V.transpose();   // rank 20 of 40
+    hsk::BlockKrylovOptions o;
+    o.rank = r;
+    o.oversample = 0;
+    o.power_iters = 3;
+    const MatrixXd top = V.leftCols(r), tail = V.rightCols(r), repeated = V.col(19).replicate(1, r);
+    const MatrixXd zero = MatrixXd::Zero(n, r);
+    for (std::uint64_t seed : {0ULL, 7ULL, 11ULL, 42ULL}) {
+      o.seed = seed;
+      for (const MatrixXd* init : {&top, &tail, &repeated, &zero}) {
+        const hsk::WarmStart w = hsk::warm_start(*init, o, 60, n);
+        HSK_CHECK(w.opts.oversample >= hsk::kWarmSafetyCols);
+        HSK_CHECK(w.V.cols() == (init == &zero ? 0 : init == &repeated ? 1 : r));
+        HSK_CHECK(w.opts.seed != seed && w.certificate_seed != seed && w.certificate_seed != w.opts.seed);
+        const Eigen::Ref<const MatrixXd> start(w.V);
+        const SvdResult f = hsk::block_krylov_svd(A, w.opts, w.V.cols() ? &start : nullptr);
+        HSK_CHECK((f.S - s.head(r)).cwiseAbs().maxCoeff() < 1e-3);
+        const double err = op_norm(MatrixXd(A - f.U * (f.U.transpose() * A)));
+        HSK_CHECK(hsk::residual_norm_estimate(A, f.U, 10, w.certificate_seed) >= err);
+      }
+    }
+    HSK_CHECK(hsk::detail::matrix_hash(top) != hsk::detail::matrix_hash(tail));
+    HSK_CHECK(hsk::detail::matrix_hash(zero) == hsk::detail::matrix_hash(-zero));
+    HSK_CHECK(throws_type<std::invalid_argument>([&]() { hsk::warm_start(V.topRows(9), o, 60, n); }));
+    HSK_CHECK(throws_type<std::invalid_argument>([&]() { hsk::warm_start(zero * std::nan(""), o, 60, n); }));
+  }
+
   std::cout << "test_hybrid_sketch passed\n";
   return 0;
 }

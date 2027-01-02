@@ -65,6 +65,8 @@ $$
 
 The bound needs probes $g_i$ that are independent of $\Omega$: probes inside the range of $Q$ would certify any error as zero. They are therefore drawn from a mixed copy of the user seed.
 
+* **Warm Start (`V_init`):** The starting block is $[\,\mathrm{orth}(V_{\mathrm{init}}),\ G\,]$ with at least 4 fresh Gaussian columns $G$, so directions missing from $V_{\mathrm{init}}$ still enter the Krylov subspace. The seeds of $G$ and of the probes $g_i$ also depend on a `SplitMix64` hash of $V_{\mathrm{init}}$. A $V_{\mathrm{init}}$ built from the random numbers of a given seed changes that hash, and with it the probes.
+
 ---
 
 ## 3. Implicit Kernel Randomized Nyström & PCG (`hsk.nystrom`)
@@ -88,6 +90,26 @@ P^{-1} = (\lambda_k + \lambda) U (\Lambda + \lambda I)^{-1} U^\top + (I - U U^\t
 $$
 
 which clusters all eigenvalues above $\lambda_k$ to $\approx 1$, reducing CG iterations from $O(\sqrt{\kappa})$ to typically $2\text{--}15$.
+
+### Recycled Galerkin Start
+
+For a sequence of related systems, a basis $Z$ of earlier solutions gives the starting point that is best in the energy norm of $A = K + \lambda I$ over the span of $Z$:
+
+$$
+x_0 = Z (Z^\top A Z)^{-1} Z^\top b
+$$
+
+$Z$ is made orthonormal first, and the small system is solved by Cholesky. Since $Z$ and $x_0$ may come from a different operator, $r_0 = b - A x_0$ is recomputed with the current one, and $x_0$ is used only if $\Vert r_0 \Vert_2 < \Vert b \Vert_2$.
+
+### Differentiable Solves (`hsk.ml.spd_solve`, `hsk.ml.rbf_kernel_solve`)
+
+For $x = (A + \mu I)^{-1} b$ and a loss with gradient $\bar{x}$, the adjoint solve $(A + \mu I) y = \bar{x}$ gives every gradient:
+
+$$
+\bar{b} = y, \qquad \bar{\mu} = -\langle y, x \rangle, \qquad \bar{A} = -\tfrac{1}{2} (y x^\top + x y^\top)
+$$
+
+For an operator or kernel with parameters $\theta$, $\bar{\theta}$ is the vector-Jacobian product of $A(\theta) x$ with $-y$. Both solves use the same preconditioner and the same true-residual test. Replacing $A$ by its Nyström approximation instead would leave an error of order $\lambda_{k+1} / \mu$ that no amount of iteration removes.
 
 ---
 

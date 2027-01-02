@@ -2419,6 +2419,40 @@ inline void thin_qr(const Eigen::Ref<const MatrixXd>& M, MatrixXd& Q_out, Matrix
   R_out.topRows(top) = qr.matrixQR().topRows(top).triangularView<Eigen::Upper>();
 }
 
+constexpr std::uint64_t kWarmSketchSalt = 0xA24BAED4963EE407ULL;  // random columns of a warm start
+constexpr std::uint64_t kWarmProbeSalt = 0x9FB21C651E98DF25ULL;   // its certificate probes
+
+// Hash of the values and their positions (-0.0 counts as 0.0). engine.py computes the same one.
+inline std::uint64_t matrix_hash(const Eigen::Ref<const MatrixXd>& M) {
+  std::uint64_t hash = 0, i = 0;
+  for (Index c = 0; c < M.cols(); ++c)
+    for (Index r = 0; r < M.rows(); ++r) {
+      const double v = M(r, c) == 0.0 ? 0.0 : M(r, c);
+      std::uint64_t bits;
+      std::memcpy(&bits, &v, sizeof bits);
+      hash ^= splitmix64(bits ^ splitmix64(i++));
+    }
+  return hash;
+}
+
+// Orthonormal basis of span(Z), leaving out zero columns and columns that depend on the others.
+// Each column is scaled first, so their sizes do not matter.
+inline MatrixXd span_basis(const Eigen::Ref<const MatrixXd>& Z) {
+  MatrixXd M(Z.rows(), Z.cols());
+  Index keep = 0;
+  for (Index j = 0; j < Z.cols(); ++j) {
+    const double peak = Z.rows() > 0 ? Z.col(j).cwiseAbs().maxCoeff() : 0.0;
+    if (!(peak > 0.0)) continue;
+    M.col(keep) = Z.col(j) / peak;
+    M.col(keep) /= M.col(keep).norm();
+    ++keep;
+  }
+  if (keep == 0) return MatrixXd(Z.rows(), 0);
+  Eigen::ColPivHouseholderQR<MatrixXd> qr(M.leftCols(keep));
+  qr.setThreshold(1e-10);
+  return qr.householderQ() * MatrixXd::Identity(Z.rows(), qr.rank());
+}
+
 // Orthonormalizes cols of Z (n x cols) against K[:, :k_filled] with 2-stage SplitMix64 rank-drop guards.
 inline void guarded_orth_against(MatrixXd& Z, const MatrixXd& K, Index k_filled, double tol,
                                  std::uint64_t base_salt, MatrixXd& Q_out) {
@@ -2833,6 +2867,39 @@ SvdResult block_krylov_svd(const MatView& A, const BlockKrylovOptions& opts,
   });
   res.S *= s;
   return res;
+}
+
+// ---------------------------------------------------------------------------
+// Warm start of block_krylov_svd from a right basis V_init, such as the V of an earlier solve.
+// V_init is never trusted: at least kWarmSafetyCols fresh random columns always join the block, so a
+// stale or rank-deficient V_init cannot confine the search. The hash of V_init goes into both seeds,
+// so neither those columns nor the certificate probes can be aligned with it in advance.
+// ---------------------------------------------------------------------------
+constexpr Index kWarmSafetyCols = 4;
+
+struct WarmStart {
+  MatrixXd V;                          // pass as seed_V. No columns: nothing usable, so start cold
+  BlockKrylovOptions opts;             // pass as opts
+  std::uint64_t certificate_seed = 0;  // pass as the seed of residual_norm_estimate[_right]
+};
+
+inline WarmStart warm_start(const Eigen::Ref<const MatrixXd>& V_init, const BlockKrylovOptions& opts,
+                            Index m, Index n) {
+  if (V_init.rows() != n) throw std::invalid_argument("warm_start: V_init must have n rows");
+  if (!V_init.allFinite()) throw std::invalid_argument("warm_start: V_init has non-finite values");
+  if (opts.rank < 1 || opts.oversample < 0)
+    throw std::invalid_argument("warm_start: rank must be >= 1 and oversample >= 0");
+  WarmStart w;
+  w.opts = opts;
+  w.opts.oversample = std::max(opts.oversample, kWarmSafetyCols);
+  const Index width = std::min<Index>(opts.rank + w.opts.oversample, std::min(m, n));
+  const Index used = std::min<Index>(std::min<Index>(V_init.cols(), opts.rank),
+                                     std::max<Index>(0, width - kWarmSafetyCols));
+  w.V = detail::span_basis(V_init.leftCols(used));
+  const std::uint64_t hash = detail::matrix_hash(V_init);
+  w.opts.seed = detail::mix_seed(detail::mix_seed(opts.seed, detail::kWarmSketchSalt), hash);
+  w.certificate_seed = detail::mix_seed(detail::mix_seed(opts.seed, detail::kWarmProbeSalt), hash);
+  return w;
 }
 
 namespace detail {

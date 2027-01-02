@@ -291,6 +291,47 @@ int main(int argc, char** argv) {
       require(f.Lambda.isZero(0.) && (f.U.transpose() * f.U - MatrixXd::Identity(4, 4)).norm() < 1e-12,
               "row 16: zero kernel");
     }
+    {
+      // v0.4.0: x0 and Z are used only if they lower the true residual.
+      const Index n = 200;
+      Row X = data(n, 3, 911);
+      MatrixXd K(n, n), B = data(n, 2, 912);
+      implicit_kernel_matmul(KernelType::RBF, X.data(), n, X.data(), n, 3, 0.3, MatrixXd::Identity(n, n), K);
+      K.diagonal().array() += 1e-2;
+      const auto solve = [&](MatrixXd& A, const MatrixXd* x0, const MatrixXd* z) {
+        std::optional<Eigen::Ref<const MatrixXd>> x, q;
+        if (x0) x.emplace(*x0);
+        if (z) q.emplace(*z);
+        return nystrom_pcg_solve_batched(KernelType::RBF, X.data(), n, 3, 0.3, 1e-2, B, A, nullptr, 1e-9, 2000, 64,
+                                         x ? &*x : nullptr, q ? &*q : nullptr);
+      };
+      const auto same = [](const PcgResult& a, const PcgResult& b) {
+        return a.iters == b.iters && a.col_iters == b.col_iters && a.col_rel_residual == b.col_rel_residual;
+      };
+      MatrixXd cold(n, 2), warm(n, 2);
+      const PcgResult rc = solve(cold, nullptr, nullptr);
+      require(rc.status == PcgStatus::Converged && rc.iters > 10, "v0.4.0: cold solve");
+      const MatrixXd bad = -cold, near = cold * (1. + 1e-6);
+      require(same(solve(warm, &bad, nullptr), rc) && warm == cold, "v0.4.0: a bad x0 changed the solve");
+      require(solve(warm, &near, nullptr).iters < rc.iters, "v0.4.0: a good x0 saves iterations");
+      MatrixXd Z(n, 4);  // both solutions at extreme scales, a repeat and a zero column
+      Z << cold.col(0) * 1e150, cold.col(1) * 1e-150, cold.col(0), VectorXd::Zero(n);
+      const PcgResult rz = solve(warm, nullptr, &Z);
+      require(rz.status == PcgStatus::Converged && rz.iters <= 2, "v0.4.0: Galerkin start");
+      require(((B - K * warm).colwise().norm().array() <= 1.01e-9 * B.colwise().norm().array()).all(),
+              "v0.4.0: true residual");
+      const MatrixXd none(n, 0), zero = MatrixXd::Zero(n, 3);
+      require(same(solve(warm, nullptr, &none), rc) && warm == cold, "v0.4.0: empty Z");
+      require(same(solve(warm, nullptr, &zero), rc) && warm == cold, "v0.4.0: zero Z");
+      MatrixXd wrong = MatrixXd::Zero(n - 1, 2), nan = MatrixXd::Constant(n, 2, std::nan(""));
+      for (const MatrixXd* m : {&wrong, &nan}) {
+        invalid([&] { solve(warm, m, nullptr); });
+        invalid([&] { solve(warm, nullptr, m); });
+      }
+      const auto indefinite = [](const Eigen::Ref<const MatrixXd>& in, Eigen::Ref<MatrixXd> out) { out = -in; };
+      MatrixXd D;
+      require(!detail::galerkin_step(indefinite, detail::span_basis(cold), B, D), "v0.4.0: indefinite projection");
+    }
 #if !defined(_WIN32)
     {
       // Row 12: a forked child inherits the worker list but not the threads.

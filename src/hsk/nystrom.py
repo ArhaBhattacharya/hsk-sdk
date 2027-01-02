@@ -14,6 +14,8 @@ Y_nu = Y + nu Omega, B = Omega^T Y_nu = R^T R (adaptive jitter applied to B *and
 C = Y_nu R^-1 = U S V^T, K ~= U diag(max(0, S^2 - nu)) U^T.
 
 PCG preconditioner: P^-1 = (lambda_k + lam) U (Lambda + lam I)^-1 U^T + (I - U U^T).
+PCG may start from a guess x0 and a recycled basis Z (see ``RecycledSubspace``). Both are used only
+where they lower the true residual, recomputed from K + lam I itself, below ||b||.
 """
 from __future__ import annotations
 
@@ -26,7 +28,7 @@ import numpy as np
 import scipy.linalg as sla
 
 from . import engine as _engine
-from .engine import fill_gaussian_splitmix64
+from .engine import _span_basis, fill_gaussian_splitmix64
 
 KernelName = Literal["rbf", "linear", "cosine"]
 _KERNELS = ("rbf", "linear", "cosine")
@@ -36,6 +38,7 @@ __all__ = [
     "set_num_threads", "get_num_threads",
     "implicit_kernel_matmul", "implicit_nystrom_fit",
     "nystrom_pcg_solve", "nystrom_pcg_solve_batched", "implicit_kernel_predict",
+    "RecycledSubspace",
 ]
 
 
@@ -273,7 +276,55 @@ def _np_nystrom_fit(X, kernel, gamma, rank, oversample, power_iters, shift_eps, 
 _PCG_MAX_RESTARTS = 3
 
 
-def _np_pcg_batched(X, kernel, gamma, lam, B, U, Lam, tol, max_iters, k_tile):
+def _galerkin_step(apply, Q, R):
+    """Q (Q^T A Q)^-1 Q^T R for an orthonormal Q. None if Q^T A Q is not safely positive definite."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        H = Q.T @ apply(Q)
+        H = 0.5 * (H + H.T)
+    if not np.isfinite(H).all():
+        return None
+    try:
+        L = np.linalg.cholesky(H)
+    except np.linalg.LinAlgError:
+        return None
+    diag = np.diag(L)
+    # The squared ratio bounds 1 / cond(H) from above.
+    if not (diag.min() / diag.max()) ** 2 > 8.0 * np.finfo(float).eps * Q.shape[1]:
+        return None
+    return Q @ sla.cho_solve((L, True), Q.T @ R, check_finite=False)
+
+
+def _np_pcg_start(apply, B, unit, nonzero, X0, Z):
+    """Where each column of A X = B starts, as ``(X, R, rel, warm)``.
+
+    X is the guess in the caller's units, and R and rel are its true residual divided by ||b_j||.
+    X0 and Z may come from another operator, so a guess is used only if that residual is below the
+    best one so far. For a cold column (warm = False, X = 0) that is ||b_j||.
+    """
+    X, R, rel = np.zeros_like(B), B / unit, nonzero.astype(np.float64)
+    warm = np.zeros(B.shape[1], dtype=bool)
+
+    def consider(C):
+        C = np.where(np.isfinite(C).all(axis=0), C, 0.0)  # one bad column must not reject the batch
+        with np.errstate(over="ignore", invalid="ignore"):
+            T = B - apply(C)
+            new = _safe_col_norms(T) / unit
+        ok = nonzero & (new < rel)
+        X[:, ok], R[:, ok], rel[ok] = C[:, ok], T[:, ok] / unit[ok], new[ok]
+        warm[ok] = True
+
+    if X0 is not None:
+        consider(X0)
+    if Z is not None and Z.shape[1]:
+        D = _galerkin_step(apply, Z, R)
+        if D is not None:
+            with np.errstate(over="ignore", invalid="ignore"):
+                C = X + D * unit
+            consider(C)
+    return X, R, rel, warm
+
+
+def _np_pcg_batched(X, kernel, gamma, lam, B, U, Lam, tol, max_iters, k_tile, X0=None, Z0=None):
     n, num_rhs = B.shape
     prepared = _np_prepare_kernel(kernel, X, X, True)
     if U is not None:
@@ -309,6 +360,11 @@ def _np_pcg_batched(X, kernel, gamma, lam, B, U, Lam, tol, max_iters, k_tile):
     col_rel = np.where(nonzero, 1.0, 0.0)             # exact while alpha is 0
     broke = np.zeros(num_rhs, dtype=bool)
     active = nonzero.copy()
+    warm = np.zeros(num_rhs, dtype=bool)
+    if X0 is not None or Z0 is not None:
+        Alpha, R, col_rel, warm = _np_pcg_start(apply, B, unit, nonzero, X0, Z0)
+        A = Alpha / unit
+        active &= ~warm | (col_rel > tol)
     iters = 0
     for cycle in range(1 + _PCG_MAX_RESTARTS):
         Z = precond(R)
@@ -367,7 +423,7 @@ def _np_pcg_batched(X, kernel, gamma, lam, B, U, Lam, tol, max_iters, k_tile):
         broke |= nonzero & (lost | unknown)
         rel[unknown] = np.inf
         # CG lowers the energy norm, so its first answer is kept even if the residual grew.
-        better = nonzero if cycle == 0 else rel < col_rel
+        better = (nonzero & (~warm | (col_iters > 0))) | (rel < col_rel) if cycle == 0 else rel < col_rel
         active = passed & ~broke & (rel > tol) & ((cycle == 0) | (rel <= 0.5 * col_rel))
         Alpha[:, better] = V[:, better]
         col_rel = np.where(better, rel, col_rel)
@@ -458,6 +514,69 @@ def implicit_nystrom_fit(
     return _np_nystrom_fit(Xa, kernel, gamma, rank, oversample, power_iters, se, sd, kt)
 
 
+class RecycledSubspace:
+    """Orthonormal basis of recent solutions, for the `Z` argument of the PCG solvers.
+
+    For a sequence of related systems, call ``add`` with each solution and pass ``Z=recycled.Z`` to the
+    next solve. It then starts from the best combination of the earlier solutions instead of from 0.
+    Solutions are kept by recency, at most `max_rank` columns of them.
+    """
+
+    def __init__(self, max_rank: int = 8):
+        self.max_rank = operator.index(max_rank)
+        if self.max_rank < 1:
+            raise ValueError("max_rank must be >= 1")
+        self._history: np.ndarray | None = None   # unit columns, newest first
+        self._basis: np.ndarray | None = None
+
+    def __len__(self) -> int:
+        """Number of stored solutions."""
+        return 0 if self._history is None else self._history.shape[1]
+
+    def add(self, solution) -> None:
+        """Record a solution: an array (n,) or (n, num_rhs), or a PcgResult / BatchedPcgResult."""
+        a = solution.alpha if isinstance(solution, (PcgResult, BatchedPcgResult)) else solution
+        a = np.asarray(a, dtype=np.float64)
+        a = a[:, None] if a.ndim == 1 else a
+        if a.ndim != 2 or a.shape[0] < 1 or not np.isfinite(a).all():
+            raise ValueError("solution must be a finite array of shape (n,) or (n, num_rhs)")
+        if self._history is not None and a.shape[0] != self._history.shape[0]:
+            raise ValueError(f"solution has {a.shape[0]} rows, expected {self._history.shape[0]}; "
+                             "call clear() before changing the problem size")
+        norms = _safe_col_norms(a)
+        if not (norms > 0.0).any():
+            return
+        new = a[:, norms > 0.0] / norms[norms > 0.0]
+        kept = new if self._history is None else np.hstack([new, self._history])
+        self._history, self._basis = kept[:, :self.max_rank].copy(), None
+
+    def clear(self) -> None:
+        """Forget every solution."""
+        self._history = self._basis = None
+
+    @property
+    def Z(self) -> np.ndarray | None:
+        """Orthonormal basis (n, r), or None while nothing is stored."""
+        if self._basis is None and self._history is not None:
+            self._basis = _span_basis(self._history)
+        return self._basis
+
+
+def _prep_start(x0, Z, shape):
+    n, num_rhs = shape
+    if x0 is not None:
+        x0 = np.asfortranarray(x0, dtype=np.float64)
+        if x0.shape != (n, num_rhs) or not np.isfinite(x0).all():
+            raise ValueError("x0 must be finite and have the shape of the right-hand side")
+    if Z is not None:
+        Z = np.asarray(Z, dtype=np.float64)
+        Z = Z[:, None] if Z.ndim == 1 else Z
+        if Z.ndim != 2 or Z.shape[0] != n or not np.isfinite(Z).all():
+            raise ValueError("Z must be a finite array with X.shape[0] rows")
+        Z = _span_basis(Z)
+    return x0, Z if Z is not None and Z.shape[1] else None
+
+
 def _prep_pcg(X, B, lam, kernel, gamma, factors, tol, max_iters, k_tile):
     kernel, gamma = _check_kernel(kernel, gamma)
     kt = _check_k_tile(k_tile)
@@ -493,7 +612,7 @@ def _prep_pcg(X, B, lam, kernel, gamma, factors, tol, max_iters, k_tile):
 def nystrom_pcg_solve_batched(
     X, B, lam: float, *, kernel: KernelName = "rbf", gamma: float = 0.05,
     factors: NystromFactors | None = None, tol: float = 1e-8, max_iters: int = 200,
-    k_tile: int = 1024, device: Literal["cpu", "cuda"] = "cpu",
+    k_tile: int = 1024, device: Literal["cpu", "cuda"] = "cpu", x0=None, Z=None,
 ) -> BatchedPcgResult:
     """Solve (K + lam I) Alpha = B column-wise with per-column convergence masking.
 
@@ -501,15 +620,21 @@ def nystrom_pcg_solve_batched(
     CONVERGED means the true relative residual is <= tol. A column that only met tol on CG's
     running estimate restarts from its true residual, within max_iters. If tol is below what
     float64 can reach for this K + lam I, the status is MAX_ITERS with the residual achieved.
+
+    `x0` (shaped like B) is a starting guess. `Z` (n x r) is a recycled basis, from which the solver adds
+    the Galerkin step ``Z (Z^T A Z)^-1 Z^T (B - A x0)`` with A = K + lam I. Each is used per column, and
+    only if it lowers the true residual; otherwise that column starts from 0, as without them.
     """
     dev = _resolve_device(device)
     Xa, Bm, lam, kernel, gamma, U, L, tol, max_iters, kt = _prep_pcg(
         X, B, lam, kernel, gamma, factors, tol, max_iters, k_tile)
+    x0, Z = _prep_start(x0, Z, Bm.shape)
     if dev == "cuda" or _native() is not None:
         mod = _engine._get_cuda_module() if dev == "cuda" else _native()
         raw = mod.nystrom_pcg(
             Xa, kernel, gamma, lam, Bm,
-            None if U is None else (np.asfortranarray(U) if dev == "cuda" else U), L, tol, max_iters, kt)
+            None if U is None else (np.asfortranarray(U) if dev == "cuda" else U), L, tol, max_iters, kt,
+            x0=x0, Z=Z)
         if len(raw) == 7:
             A, it, rel, ci, cr, st, cs = raw
             status = PcgStatus(int(st))
@@ -532,20 +657,28 @@ def nystrom_pcg_solve_batched(
         return BatchedPcgResult(np.asarray(A), int(it), float(rel),
                                 np.asarray(ci, dtype=np.int64), np.asarray(cr, dtype=np.float64),
                                 status, col_status)
-    return _np_pcg_batched(Xa, kernel, gamma, lam, np.array(Bm), U, L, tol, max_iters, kt)
+    return _np_pcg_batched(Xa, kernel, gamma, lam, np.array(Bm), U, L, tol, max_iters, kt, x0, Z)
 
 
 def nystrom_pcg_solve(
     X, b, lam: float, *, kernel: KernelName = "rbf", gamma: float = 0.05,
     factors: NystromFactors | None = None, tol: float = 1e-8, max_iters: int = 200,
-    k_tile: int = 1024, device: Literal["cpu", "cuda"] = "cpu",
+    k_tile: int = 1024, device: Literal["cpu", "cuda"] = "cpu", x0=None, Z=None,
 ) -> PcgResult:
-    """Solve (K + lam I) alpha = b with the Nystrom preconditioner (single RHS)."""
+    """Solve (K + lam I) alpha = b with the Nystrom preconditioner (single RHS).
+
+    `x0` (n,) and `Z` (n x r) start the solve as in ``nystrom_pcg_solve_batched``.
+    """
     bv = np.asarray(b, dtype=np.float64)
     if bv.ndim != 1:
         raise ValueError("b must be 1-D (use nystrom_pcg_solve_batched for multiple RHS)")
+    if x0 is not None:
+        x0 = np.asarray(x0, dtype=np.float64)
+        if x0.shape != bv.shape:
+            raise ValueError("x0 must have the shape of b")
+        x0 = x0[:, None]
     r = nystrom_pcg_solve_batched(X, bv[:, None], lam, kernel=kernel, gamma=gamma, factors=factors,
-                                  tol=tol, max_iters=max_iters, k_tile=k_tile, device=device)
+                                  tol=tol, max_iters=max_iters, k_tile=k_tile, device=device, x0=x0, Z=Z)
     return PcgResult(r.alpha[:, 0].copy(), r.iters, r.rel_residual, r.status)
 
 

@@ -851,6 +851,23 @@ nb::tuple finalize(GpuSketch& sketch, int k, nb::object rcond, bool return_devic
     return nb::make_tuple(diagnostics[0], diagnostics[1], diagnostics[2]);
 }
 
+// Host copy of an optional warm-start basis (n x r) for the Block Krylov solvers.
+struct SeedBasis {
+    nb::object owner;
+    const double* data = nullptr;
+    int cols = 0;
+    SeedBasis(nb::handle obj, int n) {
+        if (obj.is_none()) return;
+        const CpuArray arr = cpu_f64_array(obj, owner, "F");
+        if (arr.ndim() != 2 || static_cast<std::int64_t>(arr.shape(0)) != n || arr.shape(1) > arr.shape(0))
+            throw std::invalid_argument("seed_v must have n rows and at most n columns");
+        data = static_cast<const double*>(arr.data());
+        cols = static_cast<int>(arr.shape(1));
+        for (std::size_t i = 0; i < arr.size(); ++i)
+            if (!std::isfinite(data[i])) throw std::invalid_argument("seed_v has non-finite values");
+    }
+};
+
 int kernel_code(const std::string& kernel) {
     if (kernel == "rbf") return 0;
     if (kernel == "linear") return 1;
@@ -885,9 +902,10 @@ nb::tuple nystrom_fit_binding(nb::handle x_obj, const std::string& kernel, doubl
 
 nb::tuple nystrom_pcg_binding(nb::handle x_obj, const std::string& kernel, double gamma, double lam,
                               nb::handle b_obj, nb::object u_obj, nb::object lambda_obj,
-                              double tol, int max_iters, int k_tile, bool batched, bool return_device) {
+                              double tol, int max_iters, int k_tile, bool batched, bool return_device,
+                              nb::object x0_obj, nb::object z_obj) {
     const int kt = kernel_code(kernel);
-    PreparedF64Input x, b, u, lambda;
+    PreparedF64Input x, b, u, lambda, x0, z;
     load_feature_matrix(x, x_obj, "X");
     const std::int64_t n = x.shape[0];
     load_colmajor_matrix(b, b_obj, "B");
@@ -902,12 +920,27 @@ nb::tuple nystrom_pcg_binding(nb::handle x_obj, const std::string& kernel, doubl
         if (u.shape[0] != n || lambda.shape[0] != u.shape[1])
             throw std::invalid_argument("nystrom_pcg: factors do not match X");
     }
+    const bool has_x0 = !x0_obj.is_none(), has_z = !z_obj.is_none();
+    if (has_x0) {
+        load_colmajor_matrix(x0, x0_obj, "x0");
+        if (x0.shape[0] != n || x0.shape[1] != b.shape[1])
+            throw std::invalid_argument("nystrom_pcg: x0 must have the shape of B");
+    }
+    if (has_z) {
+        load_colmajor_matrix(z, z_obj, "Z");
+        if (z.shape[0] != n || z.shape[1] > n)
+            throw std::invalid_argument("nystrom_pcg: Z must have n rows and at most n columns");
+    }
     const int target_device = resolve_common_device(
-        has_u ? std::initializer_list<const PreparedF64Input*>{&x, &b, &u, &lambda}
-              : std::initializer_list<const PreparedF64Input*>{&x, &b},
+        {&x, &b, has_u ? &u : nullptr, has_u ? &lambda : nullptr, has_x0 ? &x0 : nullptr, has_z ? &z : nullptr},
         "nystrom_pcg: inputs must reside on the same device");
     x.upload_if_host(target_device);
     b.upload_if_host(target_device);
+    if (has_x0) x0.upload_if_host(target_device);
+    if (has_z) z.upload_if_host(target_device);
+    const void* x0_ptr = has_x0 ? x0.device_ptr : nullptr;
+    const void* z_ptr = has_z ? z.device_ptr : nullptr;
+    const int z_cols = has_z ? static_cast<int>(z.shape[1]) : 0;
     HskNystromFactorsDevice factors{};
     const HskNystromFactorsDevice* factors_ptr = nullptr;
     if (has_u) {
@@ -929,10 +962,12 @@ nb::tuple nystrom_pcg_binding(nb::handle x_obj, const std::string& kernel, doubl
         result = batched
             ? hsk_cuda::nystrom_pcg_batched(x.device_ptr, static_cast<int>(n),
                   static_cast<int>(x.shape[1]), b.device_ptr, static_cast<int>(b.shape[1]),
-                  gamma, lam, factors_ptr, tol, max_iters, k_tile, kt, nullptr, target_device)
+                  gamma, lam, factors_ptr, tol, max_iters, k_tile, kt, nullptr, target_device,
+                  x0_ptr, z_ptr, z_cols)
             : hsk_cuda::nystrom_pcg(x.device_ptr, static_cast<int>(n),
                   static_cast<int>(x.shape[1]), b.device_ptr, static_cast<int>(b.shape[1]),
-                  gamma, lam, factors_ptr, tol, max_iters, k_tile, kt, nullptr, target_device);
+                  gamma, lam, factors_ptr, tol, max_iters, k_tile, kt, nullptr, target_device,
+                  x0_ptr, z_ptr, z_cols);
     }
     auto da = std::make_unique<DeviceTensor>(result.result.Alpha);
     return nb::make_tuple(emit_tensor(da, return_device), result.result.iters,
@@ -1101,7 +1136,8 @@ NB_MODULE(hsk_cuda, mod) {
 
     mod.def("pipelined_block_krylov_stream", [](int m, int n, int tile_rows, nb::callable fill,
             int rank, int oversample, int power_iters, const std::string& method,
-            std::uint64_t seed, bool compute_u, bool return_device) {
+            std::uint64_t seed, bool compute_u, bool return_device, nb::object seed_v) {
+        const SeedBasis start(seed_v, n);
         if (method != "krylov" && method != "subspace") throw std::invalid_argument("method must be 'krylov' or 'subspace'");
         const bool use_krylov = (method == "krylov");
         hsk_cuda::DenseTileCallback callback = [fill = std::move(fill), n](int tile, int row, int rows, double* dst) {
@@ -1117,7 +1153,8 @@ NB_MODULE(hsk_cuda, mod) {
             std::memcpy(dst, source, sizeof(double) * static_cast<std::size_t>(rows) * static_cast<std::size_t>(n));
         };
         HskSvdResultDevice result;
-        { nb::gil_scoped_release release; result = hsk_cuda::pipelined_block_krylov_stream(m, n, tile_rows, callback, rank, oversample, power_iters, seed, compute_u, nullptr, use_krylov); }
+        { nb::gil_scoped_release release; result = hsk_cuda::pipelined_block_krylov_stream(m, n, tile_rows, callback, rank, oversample, power_iters, seed, compute_u, nullptr, use_krylov,
+            start.data, start.cols); }
         auto du = std::make_unique<DeviceTensor>(result.U);
         auto ds = std::make_unique<DeviceTensor>(result.S);
         auto dv = std::make_unique<DeviceTensor>(result.V);
@@ -1125,11 +1162,11 @@ NB_MODULE(hsk_cuda, mod) {
         return nb::make_tuple(u, emit_tensor(ds, return_device), emit_tensor(dv, return_device));
     }, "m"_a, "n"_a, "tile_rows"_a, "fill"_a, "rank"_a, "oversample"_a = 10,
        "power_iters"_a = 2, "method"_a = "krylov", "seed"_a = 42,
-       "compute_u"_a = true, "return_device"_a = false);
+       "compute_u"_a = true, "return_device"_a = false, "seed_v"_a = nb::none());
     mod.def("pipelined_block_krylov_csr", [](int m, int n, nb::handle indptr, nb::handle indices,
             nb::handle values, int rank, int oversample, int power_iters,
             const std::string& method, std::uint64_t seed, bool compute_u, int tile_rows,
-            nb::object col_mean, bool return_device) {
+            nb::object col_mean, bool return_device, nb::object seed_v) {
         if (m < 1 || n < 1) throw std::invalid_argument("CSR dimensions must be positive");
         if (method != "krylov" && method != "subspace")
             throw std::invalid_argument("method must be 'krylov' or 'subspace'");
@@ -1179,12 +1216,13 @@ NB_MODULE(hsk_cuda, mod) {
             for (double x : mu) if (!std::isfinite(x)) throw std::invalid_argument("col_mean must be finite");
             mu_ptr = mu.data();
         }
+        const SeedBasis start(seed_v, n);
         const bool use_krylov = method == "krylov";
         HskSvdResultDevice result;
         { nb::gil_scoped_release release;
           result = hsk_cuda::pipelined_block_krylov_csr(
               m, n, ip32.data(), ix32.data(), val64.data(), rank, oversample, power_iters,
-              seed, compute_u, tile_rows, nullptr, use_krylov, mu_ptr); }
+              seed, compute_u, tile_rows, nullptr, use_krylov, mu_ptr, start.data, start.cols); }
         auto du = std::make_unique<DeviceTensor>(result.U);
         auto ds = std::make_unique<DeviceTensor>(result.S);
         auto dv = std::make_unique<DeviceTensor>(result.V);
@@ -1193,20 +1231,24 @@ NB_MODULE(hsk_cuda, mod) {
     }, "m"_a, "n"_a, "indptr"_a, "indices"_a, "values"_a, "rank"_a,
        "oversample"_a = 10, "power_iters"_a = 2, "method"_a = "krylov", "seed"_a = 42,
        "compute_u"_a = true, "tile_rows"_a = 4096, "col_mean"_a = nb::none(),
-       "return_device"_a = false);
+       "return_device"_a = false, "seed_v"_a = nb::none());
     mod.def("nystrom_fit", &nystrom_fit_binding, "X"_a, "kernel"_a = "rbf", "gamma"_a = 0.05,
        "rank"_a = 64, "oversample"_a = 16, "power_iters"_a = 0, "shift_eps"_a = 1e-12,
        "seed"_a = 42, "k_tile"_a = 1024, "return_device"_a = false, "compute_dtype"_a = "float64");
     mod.def("nystrom_pcg", [](nb::handle x, const std::string& kernel, double gamma, double lam,
-       nb::handle b, nb::object u, nb::object lambda, double tol, int max_iters, int k_tile, bool return_device) {
-        return nystrom_pcg_binding(x, kernel, gamma, lam, b, u, lambda, tol, max_iters, k_tile, false, return_device);
+       nb::handle b, nb::object u, nb::object lambda, double tol, int max_iters, int k_tile, bool return_device,
+       nb::object x0, nb::object z) {
+        return nystrom_pcg_binding(x, kernel, gamma, lam, b, u, lambda, tol, max_iters, k_tile, false, return_device, x0, z);
     }, "X"_a, "kernel"_a, "gamma"_a, "lam"_a, "B"_a, "U"_a = nb::none(), "Lambda"_a = nb::none(),
-       "tol"_a = 1e-8, "max_iters"_a = 200, "k_tile"_a = 1024, "return_device"_a = false);
+       "tol"_a = 1e-8, "max_iters"_a = 200, "k_tile"_a = 1024, "return_device"_a = false,
+       "x0"_a = nb::none(), "Z"_a = nb::none());
     mod.def("nystrom_pcg_batched", [](nb::handle x, const std::string& kernel, double gamma, double lam,
-       nb::handle b, nb::object u, nb::object lambda, double tol, int max_iters, int k_tile, bool return_device) {
-        return nystrom_pcg_binding(x, kernel, gamma, lam, b, u, lambda, tol, max_iters, k_tile, true, return_device);
+       nb::handle b, nb::object u, nb::object lambda, double tol, int max_iters, int k_tile, bool return_device,
+       nb::object x0, nb::object z) {
+        return nystrom_pcg_binding(x, kernel, gamma, lam, b, u, lambda, tol, max_iters, k_tile, true, return_device, x0, z);
     }, "X"_a, "kernel"_a, "gamma"_a, "lam"_a, "B"_a, "U"_a = nb::none(), "Lambda"_a = nb::none(),
-       "tol"_a = 1e-8, "max_iters"_a = 200, "k_tile"_a = 1024, "return_device"_a = false);
+       "tol"_a = 1e-8, "max_iters"_a = 200, "k_tile"_a = 1024, "return_device"_a = false,
+       "x0"_a = nb::none(), "Z"_a = nb::none());
     mod.def("kernel_matmul", &kernel_matmul_binding, "X_A"_a, "Omega"_a, "X_B"_a = nb::none(),
        "kernel"_a = "rbf", "gamma"_a = 0.05, "k_tile"_a = 1024, "return_device"_a = false,
        "compute_dtype"_a = "float64");
@@ -1219,13 +1261,14 @@ NB_MODULE(hsk_cuda, mod) {
        "gamma"_a = 0.05, "k_tile"_a = 1024, "compute_dtype"_a = "float64", "return_device"_a = false);
     mod.def("pipelined_block_krylov_dense", [](nb::handle input, int rank, int oversample,
        int power_iters, const std::string& method, std::uint64_t seed, bool compute_u,
-       int tile_rows, bool return_device) {
+       int tile_rows, bool return_device, nb::object seed_v) {
         if (method != "krylov" && method != "subspace") throw std::invalid_argument("method must be 'krylov' or 'subspace'");
         const bool use_krylov = (method == "krylov");
         nb::object owner = nb::module_::import_("numpy").attr("ascontiguousarray")(input, "dtype"_a = "float64");
         auto array = nb::cast<nb::ndarray<double, nb::device::cpu>>(owner);
         if (array.ndim() != 2) throw std::invalid_argument("A must be 2-D");
         const int rows_total = static_cast<int>(array.shape(0)), cols = static_cast<int>(array.shape(1));
+        const SeedBasis start(seed_v, cols);
         const double* source = array.data();
         const std::size_t total = static_cast<std::size_t>(rows_total) * static_cast<std::size_t>(cols);
         for (std::size_t i = 0; i < total; ++i)
@@ -1235,13 +1278,15 @@ NB_MODULE(hsk_cuda, mod) {
                         sizeof(double) * static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
         };
         HskSvdResultDevice result;
-        { nb::gil_scoped_release release; result = hsk_cuda::pipelined_block_krylov_stream(rows_total, cols, tile_rows, fill, rank, oversample, power_iters, seed, compute_u, nullptr, use_krylov); }
+        { nb::gil_scoped_release release; result = hsk_cuda::pipelined_block_krylov_stream(rows_total, cols, tile_rows, fill, rank, oversample, power_iters, seed, compute_u, nullptr, use_krylov,
+            start.data, start.cols); }
         auto du = std::make_unique<DeviceTensor>(result.U);
         auto ds = std::make_unique<DeviceTensor>(result.S);
         auto dv = std::make_unique<DeviceTensor>(result.V);
         nb::object u = compute_u ? emit_tensor(du, return_device) : nb::none();
         return nb::make_tuple(u, emit_tensor(ds, return_device), emit_tensor(dv, return_device));
     }, "A"_a, "rank"_a, "oversample"_a = 10, "power_iters"_a = 2, "method"_a = "krylov",
-       "seed"_a = 42, "compute_u"_a = true, "tile_rows"_a = 4096, "return_device"_a = false);
+       "seed"_a = 42, "compute_u"_a = true, "tile_rows"_a = 4096, "return_device"_a = false,
+       "seed_v"_a = nb::none());
 
 }

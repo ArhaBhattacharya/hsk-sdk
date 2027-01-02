@@ -16,7 +16,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "hsk-sdk"
-version = "0.3.1"
+version = "0.4.0"
 description = "Streaming, mergeable, zero-copy low-rank sketches (CountSketch + SRHT) with a native Eigen core"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -39,8 +39,8 @@ Repository = "https://github.com/ArhaBhattacharya/hsk-sdk"
 Issues = "https://github.com/ArhaBhattacharya/hsk-sdk/issues"
 
 [project.optional-dependencies]
-test = ["pytest>=7"]
-dev = ["pytest>=7", "scikit-learn>=1.2"]
+test = ["pytest>=7", "hypothesis>=6"]
+dev = ["pytest>=7", "hypothesis>=6", "scikit-learn>=1.2"]
 sklearn = ["scikit-learn>=1.2"]
 torch = ["torch>=2.1"]
 arrow = ["pyarrow>=14.0"]

@@ -15,7 +15,8 @@
 //                              preconditioner P^{-1} = (lambda_k + lambda) U (Lambda + lambda I)^{-1} U^T
 //                              + (I - U U^T); scale-invariant rz_init guards, per-column active
 //                              masking for multi-RHS, and restarts from the true residual, which
-//                              is also what the results report.
+//                              is also what the results report. Takes an optional starting guess X0
+//                              and recycled basis Z, used only if they lower the true residual.
 //   * implicit_kernel_predict: Yhat = K(X_test, X_train) * alpha (strict shape checks).
 //
 // Data layout: feature matrices X are row-major (rows x d) contiguous float64; Omega / Y / B /
@@ -345,6 +346,69 @@ inline void check_factors(const NystromFactors* f, Index n, const char* who) {
 // past the first restart or two only the rounding limit is left, so this stays small.
 constexpr int kPcgMaxRestarts = 3;
 
+// Where each column of A X = B starts: its guess X, in the caller's units, and the true residual of
+// that guess divided by ||b_j||. Cold columns (warm = false) start from 0 and keep R = b_j / ||b_j||.
+struct PcgStart {
+  MatrixXd X, R;
+  VectorXd rel;
+  Eigen::Array<bool, Eigen::Dynamic, 1> warm;
+};
+
+// D = Q (Q^T A Q)^{-1} Q^T R for an orthonormal Q. False if Q^T A Q is not safely positive definite.
+template <class Op>
+inline bool galerkin_step(Op&& apply_operator, const MatrixXd& Q, const MatrixXd& R, MatrixXd& D) {
+  MatrixXd AQ(Q.rows(), Q.cols());
+  apply_operator(Q, AQ);
+  MatrixXd H = Q.transpose() * AQ;
+  H = 0.5 * (H + H.transpose()).eval();
+  if (!H.allFinite()) return false;
+  Eigen::LLT<MatrixXd> llt(H);
+  if (llt.info() != Eigen::Success) return false;
+  const VectorXd diag = llt.matrixLLT().diagonal();
+  const double ratio = diag.minCoeff() / diag.maxCoeff();  // its square bounds 1 / cond(H) from above
+  if (!(ratio * ratio > 8.0 * std::numeric_limits<double>::epsilon() * static_cast<double>(Q.cols())))
+    return false;
+  D = Q * llt.solve(Q.transpose() * R);
+  return true;
+}
+
+// X0 and Z may come from another operator, so a guess is used only if its residual, recomputed from
+// this operator, is below the best one so far. For a cold column that is ||b_j||.
+template <class Op>
+inline PcgStart pcg_start(Op&& apply_operator, const Eigen::Ref<const MatrixXd>& B, const VectorXd& unit,
+                          const Eigen::Array<bool, Eigen::Dynamic, 1>& nonzero,
+                          const Eigen::Ref<const MatrixXd>* X0, const Eigen::Ref<const MatrixXd>* Z) {
+  const Index n = B.rows(), num_rhs = B.cols();
+  PcgStart s;
+  s.X = MatrixXd::Zero(n, num_rhs);
+  s.R = (B.array().rowwise() / unit.transpose().array()).matrix();
+  s.rel = nonzero.cast<double>().matrix();
+  s.warm.setConstant(num_rhs, false);
+  const auto consider = [&](MatrixXd C) {
+    for (Index j = 0; j < num_rhs; ++j)
+      if (!C.col(j).allFinite()) C.col(j).setZero();  // one bad column must not reject the batch
+    MatrixXd T(n, num_rhs);
+    apply_operator(C, T);
+    T = B - T;
+    for (Index j = 0; j < num_rhs; ++j) {
+      const double rel = T.col(j).stableNorm() / unit(j);
+      if (!nonzero(j) || !(rel < s.rel(j))) continue;
+      s.X.col(j) = C.col(j);
+      s.R.col(j) = T.col(j) / unit(j);
+      s.rel(j) = rel;
+      s.warm(j) = true;
+    }
+  };
+  if (X0 != nullptr) consider(*X0);
+  if (Z != nullptr) {
+    const MatrixXd Q = span_basis(*Z);
+    MatrixXd D;
+    if (Q.cols() > 0 && galerkin_step(apply_operator, Q, s.R, D))
+      consider(s.X + (D.array().rowwise() * unit.transpose().array()).matrix());
+  }
+  return s;
+}
+
 // Multi-RHS Nystrom-PCG: (K + lambda I) Alpha[:, j] = B[:, j] for every column j, with
 // per-column convergence masking (converged / zero / breakdown columns stop updating).
 inline PcgResult nystrom_pcg_solve_view(KernelType kt, const double* X, Index n, Index d,
@@ -353,7 +417,9 @@ inline PcgResult nystrom_pcg_solve_view(KernelType kt, const double* X, Index n,
                                            Eigen::Ref<MatrixXd> Alpha,
                                            const NystromFactorView* factors = nullptr,
                                            double tol = 1e-8, int max_iters = 200,
-                                           Index k_tile = 1024) {
+                                           Index k_tile = 1024,
+                                           const Eigen::Ref<const MatrixXd>* X0 = nullptr,
+                                           const Eigen::Ref<const MatrixXd>* Z0 = nullptr) {
   detail::nystrom_check_kernel(kt, gamma, "nystrom_pcg_solve");
   if (n < 1 || d < 1) throw std::invalid_argument("nystrom_pcg_solve: n and d must be >= 1");
   if (!std::isfinite(lambda) || lambda < 0.0)
@@ -365,6 +431,10 @@ inline PcgResult nystrom_pcg_solve_view(KernelType kt, const double* X, Index n,
   if (B.rows() != n || num_rhs < 1 || Alpha.rows() != n || Alpha.cols() != num_rhs)
     throw std::invalid_argument("nystrom_pcg_solve: B and Alpha must be n x num_rhs (num_rhs >= 1)");
   if (!B.allFinite()) throw std::invalid_argument("nystrom_pcg_solve: non-finite right-hand side");
+  if (X0 != nullptr && (X0->rows() != n || X0->cols() != num_rhs || !X0->allFinite()))
+    throw std::invalid_argument("nystrom_pcg_solve: x0 must be finite, with the shape of the right-hand side");
+  if (Z0 != nullptr && (Z0->rows() != n || !Z0->allFinite()))
+    throw std::invalid_argument("nystrom_pcg_solve: Z must be finite, with n rows");
   detail::nystrom_check_features(X, n, d, "nystrom_pcg_solve");
   detail::check_factors(factors, n, "nystrom_pcg_solve");
 
@@ -429,6 +499,19 @@ inline PcgResult nystrom_pcg_solve_view(KernelType kt, const double* X, Index n,
   res.col_status.assign(static_cast<std::size_t>(num_rhs), PcgStatus::ZeroRhs);
   VectorXd col_rel = nonzero.cast<double>().matrix();  // exact while Alpha is 0
   Mask active = nonzero, passed(num_rhs), broke = Mask::Constant(num_rhs, false);
+  Mask warm = Mask::Constant(num_rhs, false);
+  if (X0 != nullptr || Z0 != nullptr) {
+    const PcgStart start = pcg_start(apply_operator, B, unit, nonzero, X0, Z0);
+    warm = start.warm;
+    for (Index j = 0; j < num_rhs; ++j) {
+      if (!warm(j)) continue;
+      Alpha.col(j) = start.X.col(j);
+      A.col(j) = start.X.col(j) / unit(j);
+      R.col(j) = start.R.col(j);
+      col_rel(j) = start.rel(j);
+      active(j) = col_rel(j) > tol;
+    }
+  }
 
   for (int cycle = 0; cycle <= kPcgMaxRestarts; ++cycle) {
     apply_precond(R, Z);
@@ -503,7 +586,8 @@ inline PcgResult nystrom_pcg_solve_view(KernelType kt, const double* X, Index n,
       }
       active(j) = passed(j) && !broke(j) && rel > tol && (cycle == 0 || rel <= 0.5 * col_rel(j));
       // CG lowers the energy norm, so its first answer is kept even if the residual grew.
-      if (cycle == 0 || rel < col_rel(j)) {
+      const bool first = cycle == 0 && !(warm(j) && res.col_iters[static_cast<std::size_t>(j)] == 0);
+      if (first || rel < col_rel(j)) {
         Alpha.col(j) = V.col(j);
         col_rel(j) = rel;
       }
@@ -533,17 +617,21 @@ inline PcgResult nystrom_pcg_solve_view(KernelType kt, const double* X, Index n,
 }  // namespace detail
 
 // Backward-compatible owning-factor entry point; bindings use the internal view directly.
+// X0 (n x num_rhs) is a starting guess and Z0 (n x r) a recycled basis for a Galerkin start. Both are
+// optional, and a column uses them only if they lower its true residual below ||b_j||.
 inline PcgResult nystrom_pcg_solve_batched(KernelType kt, const double* X, Index n, Index d,
                                            double gamma, double lambda,
                                            const Eigen::Ref<const MatrixXd>& B,
                                            Eigen::Ref<MatrixXd> Alpha,
                                            const NystromFactors* factors = nullptr,
                                            double tol = 1e-8, int max_iters = 200,
-                                           Index k_tile = 1024) {
+                                           Index k_tile = 1024,
+                                           const Eigen::Ref<const MatrixXd>* X0 = nullptr,
+                                           const Eigen::Ref<const MatrixXd>* Z0 = nullptr) {
   std::optional<detail::NystromFactorView> view;
   if (factors) view.emplace(*factors);
   return detail::nystrom_pcg_solve_view(kt, X, n, d, gamma, lambda, B, Alpha,
-                                      view ? &*view : nullptr, tol, max_iters, k_tile);
+                                      view ? &*view : nullptr, tol, max_iters, k_tile, X0, Z0);
 }
 
 // Single-RHS Nystrom-PCG (identical iteration to the batched solver with num_rhs == 1).
@@ -551,13 +639,15 @@ inline PcgResult nystrom_pcg_solve(KernelType kt, const double* X, Index n, Inde
                                    double lambda, const Eigen::Ref<const VectorXd>& b,
                                    Eigen::Ref<VectorXd> alpha,
                                    const NystromFactors* factors = nullptr, double tol = 1e-8,
-                                   int max_iters = 200, Index k_tile = 1024) {
+                                   int max_iters = 200, Index k_tile = 1024,
+                                   const Eigen::Ref<const MatrixXd>* x0 = nullptr,
+                                   const Eigen::Ref<const MatrixXd>* Z0 = nullptr) {
   if (b.size() != n || alpha.size() != n)
     throw std::invalid_argument("nystrom_pcg_solve: b and alpha must have length n");
   MatrixXd Bm = b;
   MatrixXd Am(n, 1);
   PcgResult r = nystrom_pcg_solve_batched(kt, X, n, d, gamma, lambda, Bm, Am, factors, tol,
-                                          max_iters, k_tile);
+                                          max_iters, k_tile, x0, Z0);
   alpha = Am.col(0);
   return r;
 }

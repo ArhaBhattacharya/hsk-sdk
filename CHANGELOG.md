@@ -2,6 +2,17 @@
 
 All notable changes to `hsk-sdk` are documented in this file.
 
+## [0.4.0] - 2027-01-02
+
+Solvers that start from earlier results, and linear solves that PyTorch can differentiate. Results without the new arguments are unchanged, and so is the `HSK2` format.
+
+### Added
+- **Recycled PCG:** `nystrom_pcg_solve` and `nystrom_pcg_solve_batched` accept a starting guess `x0` and a recycled basis `Z`, on the native, NumPy, and CUDA backends. A guess is used only if it lowers the residual recomputed from the current operator, so a solve never starts from a larger residual than before. `RecycledSubspace` collects `Z` from earlier solutions.
+- **Differentiable solves:** `hsk.ml.spd_solve` for dense matrices and callable operators, and `hsk.ml.rbf_kernel_solve` for RBF kernels. Gradients of the right-hand side, the shift, and the matrix, operator, or kernel parameters come from a second solve with the same preconditioner and tolerance. A solve that misses `tol` raises `SpdSolveError`, in `backward()` too.
+- **Warm-started SVD:** `rsvd_certified` accepts a right basis `V_init` on the native, NumPy, and CUDA backends. At least 4 fresh random columns always join it, and the certificate probes are independent of it.
+- C++: `hsk::warm_start`, and optional `X0` and `Z0` arguments on the PCG solvers.
+- Property tests with `hypothesis`, and `gradcheck` tests of every differentiable solve. `hypothesis` is now needed to run the test suite.
+
 ## [0.3.1] - 2027-01-01
 
 A bugfix release. Most of these bugs returned a wrong answer, or hid a failure, without an error.

@@ -1,11 +1,13 @@
-"""Pure-PyTorch adapters (model compression, PiSSA, warmstart datasets, SparseStack activation sketch, EoRA)."""
+"""PyTorch adapters (differentiable kernels and SPD solves, model compression, PiSSA, warmstart datasets, SparseStack activation sketch, EoRA)."""
 from __future__ import annotations
 
 import copy
 import math
 import operator
+import warnings
 from contextlib import nullcontext
-from typing import Iterable, Literal
+from functools import partial
+from typing import Iterable, Literal, NamedTuple
 
 import numpy as np
 import torch
@@ -13,10 +15,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import IterableDataset, get_worker_info
 
+from .. import nystrom as ny
+from ..engine import fill_gaussian_splitmix64
+from ..nystrom import _PCG_MAX_RESTARTS, PcgStatus
 from ._ids import IdLedger
 
 __all__ = [
     "rbf_kernel_matmul",
+    "rbf_kernel_solve",
+    "spd_solve",
+    "SpdSolveError",
+    "SpdSolveInfo",
     "compress_model_energy_budget",
     "init_pissa_adapter",
     "HSKSparseIterableDataset",
@@ -144,6 +153,516 @@ def _rbf_matmul_torch(X_A, Omega, X_B, gamma, k_tile: int = 1024):
             acc = acc + torch.exp(-gamma * dist2).to(dtype) @ Omega[j:j + k_tile]
         rows.append(acc)
     return torch.cat(rows)
+
+
+# ---------------------------------------------------------------------------
+# Differentiable SPD solves
+# ---------------------------------------------------------------------------
+class SpdSolveInfo(NamedTuple):
+    """Outcome of the forward solve. Residuals are true ones, ``||b_j - (A + mu I) x_j|| / ||b_j||``."""
+    status: PcgStatus
+    iters: int
+    rel_residual: float
+    col_status: tuple[PcgStatus, ...]
+    col_iters: tuple[int, ...]
+    col_rel_residual: tuple[float, ...]
+    factors: tuple[torch.Tensor, torch.Tensor] | None   # (U, Lambda) of A, to reuse as `factors`
+
+
+class SpdSolveError(RuntimeError):
+    """A forward or adjoint solve did not reach `tol`. ``info`` is that solve's ``SpdSolveInfo``."""
+
+    def __init__(self, message: str, info: SpdSolveInfo):
+        super().__init__(message)
+        self.info = info
+
+
+def _col_norms(M: torch.Tensor) -> torch.Tensor:
+    """Column 2-norms whose squares cannot overflow or vanish."""
+    peak = M.abs().amax(dim=0)
+    safe = torch.where(peak > 0, peak, torch.ones_like(peak))
+    return peak * torch.linalg.vector_norm(M / safe, dim=0)
+
+
+def _torch_span_basis(Z: torch.Tensor) -> torch.Tensor | None:
+    """Orthonormal basis of span(Z) without directions that are dependent to rounding. None if empty."""
+    norms = _col_norms(Z)
+    Z = Z[:, norms > 0] / norms[norms > 0]
+    if Z.shape[1] == 0:
+        return None
+    U, S, _ = torch.linalg.svd(Z, full_matrices=False)
+    return U[:, S > (1e-10 if Z.dtype == torch.float64 else 1e-5) * S[0]]
+
+
+def _torch_nystrom(apply_a, like: torch.Tensor, mu: float, rank: int, oversample: int, seed: int):
+    """Randomized Nystrom factors (U, Lambda) of a symmetric operator, or None if there is nothing to use.
+
+    The small projected matrix also exposes operators that are not symmetric or not positive definite:
+    its smallest eigenvalue is never below that of A.
+    """
+    n, eps = like.shape[0], torch.finfo(like.dtype).eps
+    cols = min(rank + oversample, n)
+    G = torch.from_numpy(fill_gaussian_splitmix64(n * cols, seed).reshape(cols, n)).to(like)
+    Omega, _ = torch.linalg.qr(G.mT)
+    Y = apply_a(Omega)
+    H = Omega.mT @ Y
+    _check_projection(H)
+    w, V = torch.linalg.eigh(0.5 * (H + H.mT))
+    scale = float(w.abs().max())
+    if float(w[0]) + mu < -1e3 * eps * cols * scale:
+        raise ValueError("the operator A + mu I is not positive definite")
+    keep = w > cols * eps * scale
+    if rank == 0 or not bool(keep.any()):
+        return None
+    U, S, _ = torch.linalg.svd(Y @ (V[:, keep] / w[keep].sqrt()), full_matrices=False)
+    return U[:, :rank], S[:rank] ** 2
+
+
+def _check_projection(H: torch.Tensor) -> None:
+    if not bool(torch.isfinite(H).all()):
+        raise ValueError("the operator returned non-finite values")
+    if float((H - H.mT).abs().max()) > math.sqrt(torch.finfo(H.dtype).eps) * float(H.abs().max()):
+        raise ValueError("the operator is not symmetric")
+
+
+def _torch_pcg(apply_op, B, mu, factors, tol, max_iters, X0=None, Z0=None):
+    """`hsk.nystrom`'s batched PCG for any SPD operator on any device; `Z0` must be orthonormal.
+
+    Mirrors ``_np_pcg_batched``: guesses are used only if they lower the true residual, and only the
+    true residual sets CONVERGED. Returns ``(X, iters, col_iters, col_rel, col_status)``.
+    """
+    num_rhs, eps = B.shape[1], torch.finfo(B.dtype).eps
+    U = weight = None
+    if factors is not None:
+        U, Lam = factors
+        floor = 1e-12 if B.dtype == torch.float64 else 1e-6
+        use = Lam + mu > floor * (float(Lam.max()) + mu) if Lam.numel() else Lam > 0
+        U, Lam = U[:, use], Lam[use]
+        if Lam.numel():
+            weight = ((Lam.min() + mu) / (Lam + mu))[:, None]
+        if weight is None or float(weight.min()) < 32 * eps:
+            U = None
+
+    def precond(R):
+        if U is None:
+            return R.clone()
+        T = U.mT @ R
+        return (R - U @ T) + U @ (weight * T)
+
+    def dots(a, b):
+        return (a * b).sum(dim=0)
+
+    b_norm = _col_norms(B)
+    nonzero = b_norm > 0
+    unit = torch.where(nonzero, b_norm, torch.ones_like(b_norm))
+    R = B / unit
+    best = torch.zeros_like(B)                       # best checked answer, in the caller's units
+    rel = nonzero.to(B.dtype)                        # its true residual: 1 while the answer is 0
+    warm = torch.zeros_like(nonzero)
+
+    def consider(C):
+        nonlocal best, R, rel, warm
+        C = torch.where(torch.isfinite(C).all(dim=0), C, torch.zeros_like(C))
+        T = B - apply_op(C)
+        new = _col_norms(T) / unit
+        ok = nonzero & (new < rel)
+        best, R = torch.where(ok, C, best), torch.where(ok, T / unit, R)
+        rel, warm = torch.where(ok, new, rel), warm | ok
+
+    if X0 is not None:
+        consider(X0)
+    if Z0 is not None:
+        H = Z0.mT @ apply_op(Z0)
+        L, failed = torch.linalg.cholesky_ex(0.5 * (H + H.mT))
+        d = L.diagonal()
+        if int(failed) == 0 and float(d.min() / d.max()) ** 2 > 8 * eps * d.numel():
+            consider(best + (Z0 @ torch.cholesky_solve(Z0.mT @ R, L)) * unit)
+
+    A = best / unit                                  # running answer for the normalized columns
+    active = nonzero & (~warm | (rel > tol))
+    broke = torch.zeros_like(nonzero)
+    col_iters = torch.zeros(num_rhs, dtype=torch.int64, device=B.device)
+    iters = 0
+    for cycle in range(1 + _PCG_MAX_RESTARTS):
+        Z = precond(R)
+        rz = dots(R, Z)
+        if cycle == 0 and U is not None and bool((active & ~(torch.isfinite(rz) & (rz > 0))).any()):
+            U = None                                 # lost positivity through cancellation: plain CG
+            Z = R.clone()
+            rz = dots(R, R)
+        P, rz_init = Z, rz.abs()
+        passed = torch.zeros_like(nonzero)           # met tol on the recursion
+        first_iter = iters
+        while iters < max_iters:
+            active = active & torch.isfinite(rz) & (rz > 0) & (rz > 1e-30 * rz_init)
+            if not bool(active.any()):
+                break
+            Ap = apply_op(P)
+            pAp = dots(P, Ap)
+            step = rz / pAp
+            active = active & (pAp > 0) & torch.isfinite(pAp) & torch.isfinite(step)
+            if not bool(active.any()):
+                break
+            step = torch.where(active, step, torch.zeros_like(step))
+            A = A + torch.where(active, P * step, torch.zeros_like(P))
+            R = R - torch.where(active, Ap * step, torch.zeros_like(P))
+            iters += 1
+            col_iters += active
+            cur = torch.linalg.vector_norm(R, dim=0)
+            passed = passed | (active & (cur <= tol))
+            active = active & torch.isfinite(cur) & (cur > tol)
+            if not bool(active.any()):
+                break
+            Z = precond(R)
+            rz_new = dots(R, Z)
+            P = torch.where(active, Z + P * (rz_new / rz), torch.zeros_like(P))
+            rz = torch.where(active, rz_new, rz)
+        if cycle == 0:
+            broke = nonzero & ~active & ~passed
+        if iters == first_iter:
+            break
+        V = A * unit
+        lost = ~torch.isfinite(V).all(dim=0)
+        V = torch.where(lost, torch.zeros_like(V), V)
+        T = B - apply_op(V)
+        new = _col_norms(T) / unit
+        unknown = ~torch.isfinite(new)
+        broke = broke | (nonzero & (lost | unknown))
+        new = torch.where(unknown, torch.full_like(new, math.inf), new)
+        better = new < rel
+        if cycle == 0:                               # CG's first answer is kept even if the residual grew
+            better = better | (nonzero & (~warm | (col_iters > 0)))
+        active = passed & ~broke & (new > tol) & ((cycle == 0) | (new <= 0.5 * rel))
+        best, rel = torch.where(better, V, best), torch.where(better, new, rel)
+        if iters >= max_iters or not bool(active.any()):
+            break
+        R = torch.where(active, T / unit, torch.zeros_like(T))
+
+    col_rel, col_broke, col_nonzero = rel.tolist(), broke.tolist(), nonzero.tolist()
+    col_status = tuple(
+        PcgStatus.ZERO_RHS if not col_nonzero[j] else
+        PcgStatus.CONVERGED if col_rel[j] <= tol else
+        PcgStatus.BREAKDOWN if col_broke[j] else PcgStatus.MAX_ITERS for j in range(num_rhs))
+    return best, iters, tuple(col_iters.tolist()), tuple(col_rel), col_status
+
+
+class _SolvePlan:
+    """What the forward and the adjoint solve share: operator, preconditioner, recycled basis and limits."""
+
+    saved: int | None = None                         # how many leading tensors the adjoint reads; None: all
+
+    def __init__(self, *, tol, max_iters, rank, oversample, seed, factors, Z, on_failure):
+        self.tol, self.max_iters = tol, max_iters
+        self.rank, self.oversample, self.seed = rank, oversample, seed
+        self.factors, self.Z, self.on_failure = factors, Z, on_failure
+        self.fitted = factors is not None
+        self.info: SpdSolveInfo | None = None
+
+    def solve(self, tensors, B, mu, x0=None, where="forward"):
+        with torch.no_grad(), _autocast_off(B.device):
+            X, iters, col_iters, col_rel, col_status = self._run(tensors, B, mu, x0)
+        status = next((s for s in (PcgStatus.BREAKDOWN, PcgStatus.MAX_ITERS, PcgStatus.CONVERGED)
+                       if s in col_status), PcgStatus.ZERO_RHS)
+        info = SpdSolveInfo(status, int(iters), max(col_rel), col_status, col_iters, col_rel, self.factors)
+        if status in (PcgStatus.BREAKDOWN, PcgStatus.MAX_ITERS):
+            hint = ("the operator may not be positive definite" if status == PcgStatus.BREAKDOWN else
+                    "raise max_iters, rank or mu" if info.iters >= self.max_iters else
+                    "rounding allows no smaller residual here, so use a larger tol or mu")
+            message = (f"the {where} solve stopped with {status.name} after {info.iters} iterations: relative "
+                       f"residual {info.rel_residual:.3g}, tol {self.tol:.3g}; {hint}")
+            if self.on_failure == "raise":
+                raise SpdSolveError(message, info)
+            warnings.warn(message, RuntimeWarning, stacklevel=2)
+        return X, info
+
+    def _run(self, tensors, B, mu, x0):
+        apply_a = self._operator(tensors)
+        if not self.fitted:
+            # Without a preconditioner, a small projection still checks the operator.
+            self.factors = _torch_nystrom(apply_a, B, mu, self.rank, self.oversample if self.rank else 2, self.seed)
+            self.fitted = True
+        return _torch_pcg(lambda V: apply_a(V) + mu * V, B, mu, self.factors, self.tol, self.max_iters, x0, self.Z)
+
+
+class _DensePlan(_SolvePlan):
+    def _operator(self, tensors):
+        A = tensors[0]
+        skew = float((A - A.mT).abs().max())
+        if skew > math.sqrt(torch.finfo(A.dtype).eps) * float(A.abs().max()):
+            raise ValueError("A must be symmetric")
+        sym = A if skew == 0.0 else 0.5 * (A + A.mT)
+        return lambda V: sym @ V
+
+    def vjp(self, tensors, X, cotangent, needed):
+        G = cotangent @ X.mT
+        return (0.5 * (G + G.mT),)
+
+
+class _CallablePlan(_SolvePlan):
+    def __init__(self, fn, **kwargs):
+        super().__init__(**kwargs)
+        self.fn = fn
+
+    def _call(self, V, tensors):
+        out = self.fn(V, *tensors)
+        if not isinstance(out, torch.Tensor) or out.shape != V.shape or out.dtype != V.dtype or out.device != V.device:
+            raise ValueError("the operator must map an (n, k) tensor to one of the same shape, dtype and device")
+        return out
+
+    def _operator(self, tensors):
+        return lambda V: self._call(V, tensors)
+
+    def check(self, tensors, B):
+        """Projection test for the operator, and a probe for gradients that would be lost silently."""
+        G = torch.from_numpy(fill_gaussian_splitmix64(2 * B.shape[0], self.seed).reshape(2, -1)).to(B)
+        with torch.enable_grad(), _autocast_off(B.device):
+            out = self._call(G.mT, tensors)
+        if out.requires_grad:
+            raise ValueError("the operator uses a tensor that requires grad but is not in `params`, so its "
+                             "gradient would be lost; pass it through `params`")
+        _check_projection(G @ out)
+
+    def vjp(self, tensors, X, cotangent, needed):
+        with torch.enable_grad(), _autocast_off(X.device):
+            leaves = [t.detach().requires_grad_(need) for t, need in zip(tensors, needed)]
+            out = self._call(X, leaves)
+            wanted = [t for t, need in zip(leaves, needed) if need]
+            grads = iter(torch.autograd.grad(out, wanted, grad_outputs=cotangent, allow_unused=True)
+                         if out.requires_grad else [None] * len(wanted))
+        return tuple(next(grads) if need else None for need in needed)
+
+
+class _RbfPlan(_SolvePlan):
+    """K(X, X) with an RBF kernel. Solves run in float64 on the native or CUDA engine."""
+
+    saved = 1                                        # X; gamma is kept as a float
+
+    def __init__(self, gamma, k_tile, **kwargs):
+        super().__init__(**kwargs)
+        self.gamma, self.k_tile = gamma, k_tile
+
+    def _operator(self, tensors):
+        X = tensors[0].double()
+        return lambda V: rbf_kernel_matmul(X, V, gamma=self.gamma, k_tile=self.k_tile)
+
+    def _run(self, tensors, B, mu, x0):
+        dtype, X, B = B.dtype, tensors[0].double().contiguous(), B.double()
+        cuda = _cuda_module_or_none() if X.is_cuda else None
+        if not X.is_cuda and X.device.type != "cpu" or X.is_cuda and cuda is None:
+            result = super()._run((X,), B, mu, x0)
+        else:
+            result = self._run_engine(cuda, X, B, mu, x0)
+        return (result[0].to(dtype), *result[1:])
+
+    def _run_engine(self, cuda, X, B, mu, x0):
+        """Native CPU engine when `cuda` is None."""
+        def colmajor(t):
+            return None if t is None else t.double().mT.contiguous().mT
+
+        fit = dict(rank=self.rank, oversample=self.oversample, seed=self.seed, k_tile=self.k_tile)
+        if not self.fitted and self.rank:
+            if cuda is None:
+                f = ny.implicit_nystrom_fit(X.numpy(), gamma=self.gamma, **fit)
+                self.factors = torch.from_numpy(np.array(f.U)), torch.from_numpy(np.array(f.Lambda))
+            else:
+                U, Lam, _ = cuda.nystrom_fit(X, "rbf", self.gamma, return_device=True, **fit)
+                self.factors = _from_device_tensor(U), _from_device_tensor(Lam)
+        self.fitted = True
+        U, Lam = (None, None) if self.factors is None else self.factors
+        if cuda is None:
+            r = ny.nystrom_pcg_solve_batched(
+                X.numpy(), B.numpy(), mu, gamma=self.gamma, tol=self.tol, max_iters=self.max_iters, k_tile=self.k_tile,
+                factors=None if U is None else ny.NystromFactors(U.double().numpy(), Lam.double().numpy(), 0.0),
+                x0=None if x0 is None else x0.double().numpy(), Z=None if self.Z is None else self.Z.double().numpy())
+            return (torch.from_numpy(np.array(r.alpha)), r.iters, tuple(map(int, r.col_iters)),
+                    tuple(map(float, r.col_rel_residual)), r.col_status)
+        alpha, iters, _, col_iters, col_rel, _, col_status = cuda.nystrom_pcg_batched(
+            X, "rbf", self.gamma, mu, colmajor(B), colmajor(U), None if Lam is None else Lam.double().contiguous(),
+            self.tol, self.max_iters, self.k_tile, return_device=True, x0=colmajor(x0), Z=colmajor(self.Z))
+        return (_from_device_tensor(alpha), iters, tuple(map(int, col_iters)), tuple(map(float, col_rel)),
+                tuple(PcgStatus(int(s)) for s in col_status))
+
+    def vjp(self, tensors, X, cotangent, needed):
+        dtype, X, cotangent = tensors[0].dtype, X.double(), cotangent.double()
+        grads = [None, None]
+        with torch.enable_grad():
+            leaves = [tensors[0].detach().double().contiguous().requires_grad_(needed[0]),
+                      torch.tensor(self.gamma, dtype=torch.float64, device=X.device, requires_grad=needed[1])]
+            wanted = [i for i in (0, 1) if needed[i]]
+            features, gamma = leaves
+            n = features.shape[0]
+            # One row tile at a time, so the PyTorch path never holds the graph of the whole kernel.
+            step = n if features.is_cuda and _cuda_module_or_none() is not None else self.k_tile
+            for i in range(0, n if wanted else 0, step):
+                rows = features if step >= n else features[i:i + step]
+                out = rbf_kernel_matmul(rows, X, None if step >= n else features, gamma=gamma, k_tile=self.k_tile)
+                for w, g in zip(wanted, torch.autograd.grad(out, [leaves[w] for w in wanted],
+                                                            grad_outputs=cotangent[i:i + step])):
+                    grads[w] = g if grads[w] is None else grads[w] + g
+        return tuple(None if g is None else g.to(dtype) for g in grads)
+
+
+class _SpdSolve(torch.autograd.Function):
+    """x = (A + mu I)^-1 b. The adjoint solves with the same operator, preconditioner and residual test."""
+
+    @staticmethod
+    def forward(ctx, plan, x0, b, mu, *tensors):
+        ctx.plan, ctx.mu = plan, float(mu.detach())           # values, not tensors: later in-place edits must not matter
+        ctx.scalars = [(t.dtype, t.device) if t.ndim == 0 else None for t in (mu, *tensors)]
+        X, plan.info = plan.solve([t.detach() for t in tensors], b.detach(), ctx.mu, x0)
+        ctx.save_for_backward(X, *tensors[:plan.saved])
+        return X
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if torch.is_grad_enabled():
+            raise RuntimeError("double backward is not supported by the SPD solves; use create_graph=False")
+        X, *tensors = ctx.saved_tensors                  # raises if a saved tensor was edited in place
+        _, _, need_b, need_mu, *needed = ctx.needs_input_grad
+        adjoint, _ = ctx.plan.solve(tensors, grad_output, ctx.mu, where="adjoint")
+        grads = ctx.plan.vjp(tensors, X, -adjoint, needed) if any(needed) else [None] * len(needed)
+        g_mu = None
+        if need_mu:
+            dtype, device = ctx.scalars[0]
+            g_mu = -(adjoint * X).sum().to(device=device, dtype=dtype)
+        grads = [g if g is None or where is None else g.to(device=where[1], dtype=where[0])
+                 for g, where in zip(grads, ctx.scalars[1:])]
+        return None, None, adjoint if need_b else None, g_mu, *grads
+
+
+def _cuda_module_or_none():
+    from hsk import engine
+    try:
+        return engine._get_cuda_module()
+    except RuntimeError:                             # extension not installed
+        return None
+
+
+def _scalar(value, name: str, like: torch.Tensor) -> torch.Tensor:
+    t = value if isinstance(value, torch.Tensor) else torch.tensor(float(value), dtype=torch.float64)
+    if t.numel() != 1 or not t.is_floating_point():
+        raise ValueError(f"{name} must be a float or a scalar tensor")
+    number = float(t.detach())
+    if not (math.isfinite(number) and number >= 0.0):
+        raise ValueError(f"{name} must be finite and >= 0")
+    return t.reshape(())
+
+
+def _run_solve(make_plan, b, mu, tensors, *, x0, Z, factors, rank, oversample, tol, max_iters, seed,
+               on_failure, return_info, check=False):
+    if not isinstance(b, torch.Tensor) or b.dtype not in (torch.float32, torch.float64):
+        raise TypeError("b must be a float32 or float64 tensor")
+    if b.ndim not in (1, 2) or b.numel() == 0:
+        raise ValueError("b must be non-empty, with shape (n,) or (n, num_rhs)")
+    n, vector = b.shape[0], b.ndim == 1
+    B = b[:, None] if vector else b
+    if not bool(torch.isfinite(B).all()):
+        raise ValueError("b has non-finite values")
+    rank, oversample, max_iters = map(operator.index, (rank, oversample, max_iters))
+    if rank < 0 or oversample < 0 or max_iters < 0:
+        raise ValueError("rank, oversample and max_iters must be >= 0")
+    seed = operator.index(seed)
+    if not 0 <= seed < 2 ** 64:
+        raise ValueError("seed must be in [0, 2**64)")
+    tol = (1e-10 if b.dtype == torch.float64 else 1e-5) if tol is None else float(tol)
+    if not math.isfinite(tol) or tol <= 0.0:
+        raise ValueError("tol must be finite and > 0")
+    if on_failure not in ("raise", "warn"):
+        raise ValueError("on_failure must be 'raise' or 'warn'")
+
+    def start(value, name, shape):
+        if value is None:
+            return None
+        t = torch.as_tensor(value).detach().to(B)
+        t = t[:, None] if t.ndim == 1 else t
+        if t.ndim != 2 or t.shape[0] != n or (shape is not None and t.shape != shape) or not bool(torch.isfinite(t).all()):
+            raise ValueError(f"{name} must be finite and match the shape of b")
+        return t
+
+    x0 = start(x0, "x0", B.shape)
+    Z = start(Z, "Z", None)
+    if factors is not None:
+        U, Lam = (torch.as_tensor(f).detach().to(B) for f in factors[:2])
+        if U.ndim != 2 or U.shape[0] != n or Lam.shape != U.shape[1:] or not bool(
+                torch.isfinite(U).all() and torch.isfinite(Lam).all() and (Lam >= 0).all()):
+            raise ValueError("factors must be a finite (U, Lambda) with U of shape (n, k) and Lambda >= 0")
+        factors = U, Lam
+    plan = make_plan(tol=tol, max_iters=max_iters, rank=rank, oversample=oversample, seed=seed, factors=factors,
+                     Z=None if Z is None else _torch_span_basis(Z), on_failure=on_failure)
+    if check:
+        plan.check([t.detach() for t in tensors], B.detach())
+    X = _SpdSolve.apply(plan, x0, B, _scalar(mu, "mu", B), *tensors)
+    X = X[:, 0] if vector else X
+    return (X, plan.info) if return_info else X
+
+
+def spd_solve(A, b: torch.Tensor, *, mu: float | torch.Tensor = 0.0, params: Iterable[torch.Tensor] = (),
+              x0=None, Z=None, factors=None, rank: int = 64, oversample: int = 16, tol: float | None = None,
+              max_iters: int = 1000, seed: int = 42, on_failure: Literal["raise", "warn"] = "raise",
+              return_info: bool = False):
+    """Solve ``(A + mu I) x = b`` by Nystrom-preconditioned CG, with gradients for `b`, `mu` and `A`.
+
+    `A` is a symmetric (n, n) tensor, or a callable ``A(V, *params)`` that returns the product of a
+    symmetric operator with an (n, k) tensor. The callable's differentiable tensors must go through
+    `params`. ``A + mu I`` must be positive definite.
+
+    backward() runs one more solve, ``(A + mu I) y = grad``, with the same preconditioner. Both solves are
+    accepted only if the residual recomputed from the operator is <= `tol` (default 1e-10 in float64, 1e-5
+    in float32) relative to the right-hand side. Otherwise they raise ``SpdSolveError``, or warn with
+    ``on_failure="warn"``. For a dense `A` the gradient is symmetric.
+
+    `x0` and `Z` start the forward solve as in ``hsk.nystrom_pcg_solve``; `Z` also starts the adjoint.
+    `factors` reuses ``info.factors`` of an earlier call. With `return_info`, returns ``(x, SpdSolveInfo)``.
+    """
+    options = dict(x0=x0, Z=Z, factors=factors, rank=rank, oversample=oversample, tol=tol, max_iters=max_iters,
+                   seed=seed, on_failure=on_failure, return_info=return_info)
+    params = tuple(params)
+    if not isinstance(A, torch.Tensor):
+        if not callable(A):
+            raise TypeError("A must be a tensor or a callable")
+        if not all(isinstance(p, torch.Tensor) for p in params):
+            raise TypeError("params must be tensors")
+        return _run_solve(partial(_CallablePlan, A), b, mu, params, check=True, **options)
+    if params:
+        raise ValueError("params is only for a callable A")
+    if A.ndim != 2 or A.shape[0] != A.shape[1] or not isinstance(b, torch.Tensor) or b.ndim < 1 or b.shape[0] != A.shape[0]:
+        raise ValueError("A must be square, with as many rows as b")
+    if A.dtype != b.dtype or A.device != b.device:
+        raise ValueError("A and b must have the same dtype and device")
+    if A.dtype not in (torch.float32, torch.float64):
+        raise TypeError("A must be a float32 or float64 tensor")
+    if not bool(torch.isfinite(A).all()):
+        raise ValueError("A has non-finite values")
+    if float(A.detach().diagonal().min()) + float(_scalar(mu, "mu", A).detach()) <= 0.0:
+        raise ValueError("A + mu I is not positive definite: it has a diagonal entry <= 0")
+    return _run_solve(_DensePlan, b, mu, (A,), **options)
+
+
+def rbf_kernel_solve(X: torch.Tensor, b: torch.Tensor, mu: float | torch.Tensor, *,
+                     gamma: float | torch.Tensor = 0.05, x0=None, Z=None, factors=None, rank: int = 64,
+                     oversample: int = 16, tol: float | None = None, max_iters: int = 1000, k_tile: int = 1024,
+                     seed: int = 42, on_failure: Literal["raise", "warn"] = "raise", return_info: bool = False):
+    """Solve ``(K + mu I) x = b`` for the RBF kernel ``K_ij = exp(-gamma ||X_i - X_j||²)``.
+
+    Differentiable in `X`, `b`, `mu` and `gamma`, without storing K. The solves run in float64 on the
+    native CPU engine, or on ``hsk_cuda`` for CUDA tensors; float32 inputs are converted and the results
+    converted back. Everything else is as in ``spd_solve``.
+    """
+    if not isinstance(X, torch.Tensor) or X.dtype not in (torch.float32, torch.float64):
+        raise TypeError("X must be a float32 or float64 tensor")
+    if X.ndim != 2 or X.numel() == 0 or not isinstance(b, torch.Tensor) or b.ndim < 1 or b.shape[0] != X.shape[0]:
+        raise ValueError("X must be a non-empty (n, d) tensor, with as many rows as b")
+    if X.device != b.device:
+        raise ValueError("X and b must be on the same device")
+    if not bool(torch.isfinite(X).all()):
+        raise ValueError("X has non-finite values")
+    k_tile = operator.index(k_tile)
+    if k_tile < 1:
+        raise ValueError("k_tile must be >= 1")
+    gamma_t = _scalar(gamma, "gamma", X)
+    return _run_solve(partial(_RbfPlan, float(gamma_t.detach()), k_tile), b, mu, (X, gamma_t), x0=x0, Z=Z,
+                      factors=factors, rank=rank, oversample=oversample, tol=tol, max_iters=max_iters,
+                      seed=seed, on_failure=on_failure, return_info=return_info)
 
 
 def _torch_rsvd(

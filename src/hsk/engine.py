@@ -237,6 +237,9 @@ def _splitmix64(x: np.ndarray) -> np.ndarray:
 
 _CERT_SALT = 0xC3A5C85C97CB3127      # certificate probes (same value in hybrid_sketch.hpp)
 _SPECTRAL_SALT = 0x9AE16A3B2F90404F  # residual power iteration
+_WARM_SKETCH_SALT = 0xA24BAED4963EE407  # random columns of a warm start
+_WARM_PROBE_SALT = 0x9FB21C651E98DF25   # its certificate probes
+_WARM_SAFETY_COLS = 4                   # fresh random columns that always join V_init
 
 
 def _mix_seed(seed: int, salt: int = 0) -> int:
@@ -1362,6 +1365,48 @@ def _fill_test_matrix_cols(
     raise ValueError(f"test_matrix must be 'gaussian', 'rademacher', or 'hsk', got {test_matrix!r}")
 
 
+def _span_basis(Z: np.ndarray) -> np.ndarray:
+    """Orthonormal basis of span(Z), leaving out zero columns and columns that depend on the others."""
+    peak = np.abs(Z).max(axis=0, initial=0.0)
+    M = Z[:, peak > 0.0] / peak[peak > 0.0]
+    if M.size == 0:
+        return np.empty((Z.shape[0], 0), dtype=np.float64, order="F")
+    Q, R, _ = sla.qr(M / np.linalg.norm(M, axis=0), mode="economic", pivoting=True, check_finite=False)
+    diag = np.abs(np.diag(R))
+    return np.asfortranarray(Q[:, :int(np.count_nonzero(diag > 1e-10 * diag[0]))])
+
+
+def _matrix_hash(M: np.ndarray) -> int:
+    """Hash of the values and their positions (-0.0 counts as 0.0), as detail::matrix_hash."""
+    bits = (np.asarray(M, dtype=np.float64) + 0.0).ravel(order="F").view(np.uint64)
+    return int(np.bitwise_xor.reduce(_splitmix64(bits ^ _splitmix64(np.arange(bits.size, dtype=np.uint64))),
+                                     initial=_U64(0)))
+
+
+def _check_v_init(V_init, n: int) -> np.ndarray:
+    V = np.asarray(V_init, dtype=np.float64)
+    if V.ndim != 2 or V.shape[0] != n:
+        raise ValueError(f"rsvd_certified: V_init must be 2-D with n ({n}) rows, got shape {V.shape}")
+    if not np.isfinite(V).all():
+        raise ValueError("rsvd_certified: V_init has non-finite values")
+    return V
+
+
+def _warm_start(V: np.ndarray, rank: int, oversample: int, seed: int, m: int, n: int):
+    """``(seed_V, oversample, sketch_seed, certificate_seed)`` for a start from V, as hsk::warm_start.
+
+    V is never trusted: fresh random columns always join the block, so a stale or rank-deficient V
+    cannot confine the search. The hash of V goes into both seeds, so neither those columns nor the
+    certificate probes can be aligned with it in advance.
+    """
+    oversample = max(oversample, _WARM_SAFETY_COLS)
+    width = min(rank + oversample, m, n)
+    used = min(V.shape[1], rank, max(0, width - _WARM_SAFETY_COLS))
+    h = _matrix_hash(V)
+    return (_span_basis(V[:, :used]), oversample,
+            _mix_seed(_mix_seed(seed, _WARM_SKETCH_SALT), h), _mix_seed(_mix_seed(seed, _WARM_PROBE_SALT), h))
+
+
 def _guarded_orth_against(
     Z: np.ndarray, K_prev: np.ndarray, tol: float, base_salt: int
 ) -> np.ndarray:
@@ -1649,7 +1694,8 @@ def _block_krylov_tsqr(
 
 
 def _rsvd_certified_cuda(A, rank, oversample, power_iters, seed, method, compute_u, shape,
-                         tile_rows: int = 4096, col_mean: np.ndarray | None = None) -> CertifiedSVDResult:
+                         tile_rows: int = 4096, col_mean: np.ndarray | None = None,
+                         V_init: np.ndarray | None = None) -> CertifiedSVDResult:
     """device='cuda': out-of-core pipelined Block Krylov over a 2-slot pinned ring buffer.
 
     Dense / SciPy-sparse in-memory inputs and re-readable row-block chunk iterables are supported.
@@ -1669,9 +1715,15 @@ def _rsvd_certified_cuda(A, rank, oversample, power_iters, seed, method, compute
     if cm is not None and (cm.ndim != 1 or cm.shape[0] != n or not np.isfinite(cm).all()):
         raise ValueError("rsvd_certified: col_mean must be finite 1-D of length n")
     scaled = _rsvd_rescaled(op, cm, rank=rank, oversample=oversample, power_iters=power_iters, seed=seed,
-                            method=method, compute_u=compute_u, device="cuda")
+                            method=method, compute_u=compute_u, device="cuda", V_init=V_init)
     if scaled is not None:
         return scaled
+    cert_seed, warm = seed, {}
+    if V_init is not None:
+        V0, oversample, seed, cert_seed = _warm_start(
+            _check_v_init(V_init, n), rank, oversample, seed, m, n)
+        if V0.shape[1]:
+            warm["seed_v"] = V0
     if op.kind in ("dense", "csr"):
         def fill(_t, r0, rows):
             if op.kind == "dense":
@@ -1708,14 +1760,15 @@ def _rsvd_certified_cuda(A, rank, oversample, power_iters, seed, method, compute
         ip, ix, data = _csr_arrays(csr_native, m, n, caller="rsvd_certified")
         U, S, V = cuda.pipelined_block_krylov_csr(
             m, n, ip, ix, data, rank, oversample, power_iters, method, seed,
-            bool(compute_u), int(min(tile_rows, m)), cm)
+            bool(compute_u), int(min(tile_rows, m)), cm, **warm)
     else:
         U, S, V = cuda.pipelined_block_krylov_stream(
-            m, n, int(min(tile_rows, m)), fill, rank, oversample, power_iters, method, seed, bool(compute_u))
+            m, n, int(min(tile_rows, m)), fill, rank, oversample, power_iters, method, seed, bool(compute_u),
+            **warm)
     U = None if U is None else np.asarray(U)
     S, V = np.asarray(S), np.asarray(V)
     cert_op = _make_centered_np_linop(op, cm) if cm is not None else op
-    cert = residual_norm_estimate(cert_op, U if compute_u else V, seed=seed, right=not compute_u)
+    cert = residual_norm_estimate(cert_op, U if compute_u else V, seed=cert_seed, right=not compute_u)
     return CertifiedSVDResult(U, S, V, float(cert))
 
 
@@ -1824,9 +1877,18 @@ def rsvd_certified(
     compute_u: bool = True,
     device: Literal["cpu", "cuda"] = "cpu",
     col_mean: np.ndarray | None = None,
+    V_init: np.ndarray | None = None,
 ) -> CertifiedSVDResult:
-    """Certified multi-pass randomized SVD (Block Krylov / Subspace + Streaming TSQR)."""
+    """Certified multi-pass randomized SVD (Block Krylov / Subspace + Streaming TSQR).
+
+    `V_init` (n x r) warm-starts from a right basis, such as the ``V`` of an earlier, similar matrix.
+    Its leading `rank` columns join at least 4 fresh random ones, so a stale or wrong basis costs
+    accuracy at worst, and the certificate still bounds the error: its probes depend on `V_init` only
+    through a hash. With a good `V_init`, a smaller `power_iters` reaches the same accuracy.
+    """
     _check_device(device)
+    if V_init is not None and init_sketch is not None:
+        raise ValueError("rsvd_certified: pass either init_sketch or V_init, not both")
     if device == "cuda":
         if init_sketch is not None:
             raise ValueError("rsvd_certified(device='cuda'): init_sketch is not supported on CUDA")
@@ -1837,7 +1899,7 @@ def rsvd_certified(
         if float(c_factor) != 8.0 and test_matrix != "gaussian":
             raise ValueError("rsvd_certified(device='cuda'): non-default c_factor is not supported on CUDA")
         return _rsvd_certified_cuda(A, rank, oversample, power_iters, seed, method, compute_u, shape,
-                                    col_mean=col_mean)
+                                    col_mean=col_mean, V_init=V_init)
     rank = int(rank)
     oversample = int(oversample)
     power_iters = int(power_iters)
@@ -1880,6 +1942,8 @@ def rsvd_certified(
                 raise ValueError(f"rsvd_certified: shape {shape} does not match A.shape {(m, n)}")
             if cm_vec is not None and cm_vec.shape[0] != n:
                 raise ValueError(f"rsvd_certified: col_mean length {cm_vec.shape[0]} != n ({n})")
+            if V_init is not None:
+                V_init = _check_v_init(V_init, n)
             seed_V = None
             if init_sketch is not None:
                 if (init_sketch.p.m, init_sketch.p.n) != (m, n):
@@ -1891,7 +1955,7 @@ def rsvd_certified(
                 ip, ix, data = _csr_arrays(A, m, n, caller="rsvd_certified")
                 U, S, V, cert = _native.block_krylov_csr(
                     m, n, ip, ix, data, rank, oversample, power_iters,
-                    method, test_matrix, c_factor, seed, compute_u, seed_V, cm_vec,
+                    method, test_matrix, c_factor, seed, compute_u, seed_V, cm_vec, V_init,
                 )
                 return CertifiedSVDResult(U, S, V, float(cert))
         else:
@@ -1905,6 +1969,8 @@ def rsvd_certified(
                 raise ValueError(f"rsvd_certified: col_mean length {cm_vec.shape[0]} != n ({n})")
             if init_sketch is not None and (init_sketch.p.m, init_sketch.p.n) != (m, n):
                 raise ValueError("rsvd_certified: init_sketch shape does not match A")
+            if V_init is not None:
+                V_init = _check_v_init(V_init, n)
             if _native is not None:
                 seed_V = None
                 if init_sketch is not None and (rank + oversample < min(m, n)):
@@ -1913,7 +1979,7 @@ def rsvd_certified(
                     seed_V = init_sketch.finalize(k0).V
                 U, S, V, cert = _native.block_krylov_dense(
                     arr, rank, oversample, power_iters,
-                    method, test_matrix, c_factor, seed, compute_u, seed_V, cm_vec,
+                    method, test_matrix, c_factor, seed, compute_u, seed_V, cm_vec, V_init,
                 )
                 return CertifiedSVDResult(U, S, V, float(cert))
             # Pure-NumPy / SciPy exact thin-SVD crossover for in-memory dense arrays
@@ -1941,7 +2007,7 @@ def rsvd_certified(
             raise ValueError(f"rsvd_certified: col_mean length {cm_vec.shape[0]} != n ({n})")
     scaled = _rsvd_rescaled(op, cm_vec, rank=rank, oversample=oversample, power_iters=power_iters,
                             c_factor=c_factor, seed=seed, method=method, test_matrix=test_matrix,
-                            init_sketch=init_sketch, compute_u=compute_u)
+                            init_sketch=init_sketch, compute_u=compute_u, V_init=V_init)
     if scaled is not None:
         return scaled
     if cm_vec is not None:
@@ -1953,6 +2019,10 @@ def rsvd_certified(
         l_eff = min(rank + oversample, m, n)
         k0 = min(init_sketch.p.rank, l_eff)
         seed_V = init_sketch.finalize(k0).V
+    cert_seed = seed
+    if V_init is not None:
+        seed_V, oversample, seed, cert_seed = _warm_start(
+            _check_v_init(V_init, n), rank, oversample, seed, m, n)
 
     U, S, V = _block_krylov_tsqr(
         op,
@@ -1966,7 +2036,7 @@ def rsvd_certified(
         compute_u=compute_u,
         seed_V=seed_V,
     )
-    cert = residual_norm_estimate(op, U if compute_u else V, seed=seed, right=not compute_u)
+    cert = residual_norm_estimate(op, U if compute_u else V, seed=cert_seed, right=not compute_u)
     return CertifiedSVDResult(U, S, V, float(cert))
 
 

@@ -4419,7 +4419,8 @@ struct PcgResult {
 
 inline PcgResult nystrom_pcg_solve_batched(
     KernelType, const double*, int, int, double, double, const double*, int, double*,
-    const NystromFactorsGpu*, double, int, int, cudaStream_t, CudaContext*, ImplicitKernelWorkspace*);
+    const NystromFactorsGpu*, double, int, int, cudaStream_t, CudaContext*, ImplicitKernelWorkspace*,
+    const double*, const double*, int);
 
 // Single RHS deliberately shares the batched implementation and status rules.
 inline PcgResult nystrom_pcg_solve(KernelType kt,
@@ -4431,10 +4432,12 @@ inline PcgResult nystrom_pcg_solve(KernelType kt,
                                    double tol = 1e-8, int max_iters = 200,
                                    cudaStream_t stream = 0,
                                    CudaContext* ctx = nullptr,
-                                   ImplicitKernelWorkspace* ext_ws = nullptr) {
+                                   ImplicitKernelWorkspace* ext_ws = nullptr,
+                                   const double* d_x0 = nullptr,
+                                   const double* d_basis = nullptr, int basis_cols = 0) {
     return nystrom_pcg_solve_batched(kt, d_X, n, d, gamma, lambda, d_b, 1, d_alpha,
                                      factors, tol, max_iters, ext_ws ? ext_ws->kTile : 1024,
-                                     stream, ctx, ext_ws);
+                                     stream, ctx, ext_ws, d_x0, d_basis, basis_cols);
 }
 
 namespace detail {
@@ -4486,6 +4489,67 @@ __global__ void kernel_pcg_true_residual(const double* B, const double* KV, int 
     }
 }
 
+// V = X + V * scale per column: a Galerkin step added to the current guess, in the caller's units.
+__global__ void kernel_pcg_add_step(const double* X, int n, std::size_t count, const double* scale,
+                                    double* V) {
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += stride)
+        V[i] = X[i] + V[i] * scale[i / n];
+}
+
+// For columns with take[j] != 0: start from the guess V, whose scaled true residual is T.
+__global__ void kernel_pcg_take_start(const int* take, const double* V, const double* T, int n,
+                                      std::size_t count, const double* scale,
+                                      double* X, double* A, double* R) {
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += stride) {
+        const std::size_t j = i / n;
+        if (take[j] == 0) continue;
+        X[i] = V[i];
+        A[i] = V[i] / scale[j];
+        R[i] = T[i];
+    }
+}
+
+// Solves H C = G in place on the host; H (r x r) and G (r x cols) are column-major. Returns false if H
+// is not safely positive definite (same test as galerkin_step in native/nystrom_cpu.hpp).
+inline bool solve_small_spd(int r, std::vector<double>& H, int cols, std::vector<double>& G) {
+    const auto h = [&](int i, int j) -> double& { return H[static_cast<std::size_t>(j) * r + i]; };
+    for (int j = 0; j < r; ++j)
+        for (int i = j; i < r; ++i) h(i, j) = 0.5 * (h(i, j) + h(j, i));
+    double lo = std::numeric_limits<double>::infinity(), hi = 0.0;
+    for (int j = 0; j < r; ++j) {
+        double pivot = h(j, j);
+        for (int k = 0; k < j; ++k) pivot -= h(j, k) * h(j, k);
+        if (!(pivot > 0.0) || !std::isfinite(pivot)) return false;
+        pivot = std::sqrt(pivot);
+        lo = std::min(lo, pivot);
+        hi = std::max(hi, pivot);
+        h(j, j) = pivot;
+        for (int i = j + 1; i < r; ++i) {
+            double v = h(i, j);
+            for (int k = 0; k < j; ++k) v -= h(i, k) * h(j, k);
+            h(i, j) = v / pivot;
+        }
+    }
+    const double ratio = lo / hi;
+    if (!(ratio * ratio > 8.0 * std::numeric_limits<double>::epsilon() * r)) return false;
+    for (int c = 0; c < cols; ++c) {
+        double* x = G.data() + static_cast<std::size_t>(c) * r;
+        for (int i = 0; i < r; ++i) {
+            for (int k = 0; k < i; ++k) x[i] -= h(i, k) * x[k];
+            x[i] /= h(i, i);
+        }
+        for (int i = r - 1; i >= 0; --i) {
+            for (int k = i + 1; k < r; ++k) x[i] -= h(k, i) * x[k];
+            x[i] /= h(i, i);
+        }
+    }
+    return true;
+}
+
 // CG updates its residual by recursion, and rounding makes that drift below the true residual.
 // A column that passes on the recursion but fails the check restarts from its true residual;
 // past the first restart or two only the rounding limit is left (as in native/nystrom_cpu.hpp).
@@ -4497,6 +4561,8 @@ constexpr int kPcgMaxRestarts = 3;
 //   Solves (K + lambda * I) * Alpha[:, j] = B[:, j] for j in [0, num_rhs) simultaneously,
 //   with per-column convergence masking (zero division-by-zero on converged/zero columns).
 //   Mirrors detail::nystrom_pcg_solve_view in native/nystrom_cpu.hpp.
+//   d_X0 (n x num_rhs) is an optional starting guess. d_basis (n x basis_cols, orthonormal) is an optional
+//   recycled basis for a Galerkin start. A column uses them only if they lower its true residual.
 inline PcgResult nystrom_pcg_solve_batched(
         KernelType kt,
         const double* d_X, int n, int d, double gamma,
@@ -4508,7 +4574,9 @@ inline PcgResult nystrom_pcg_solve_batched(
         int kTile = 1024,
         cudaStream_t stream = 0,
         CudaContext* ctx = nullptr,
-        ImplicitKernelWorkspace* ext_ws = nullptr) {
+        ImplicitKernelWorkspace* ext_ws = nullptr,
+        const double* d_X0 = nullptr,
+        const double* d_basis = nullptr, int basis_cols = 0) {
     if (n < 1 || d < 1 || num_rhs < 1 || kTile < 1) {
         throw std::invalid_argument("nystrom_pcg_solve_batched: n, d, num_rhs, kTile must be >= 1");
     }
@@ -4537,9 +4605,15 @@ inline PcgResult nystrom_pcg_solve_batched(
     const auto n_rhs = mul_size_t(n, num_rhs);
     const auto bytes = mul_size_t(n_rhs, sizeof(double));
     const int k = factors ? factors->k : 0;
+    if (basis_cols < 0 || (basis_cols > 0 && !d_basis))
+        throw std::invalid_argument("nystrom_pcg_solve_batched: invalid recycled basis");
     const char* nonfinite = "nystrom_pcg_solve_batched: non-finite X, B or U";
     detail::require_finite<double>(d_X, nullptr, mul_size_t(n, d), nonfinite, stream);
     detail::require_finite<double>(d_B, nullptr, n_rhs, nonfinite, stream);
+    const char* nonfinite_start = "nystrom_pcg_solve_batched: x0 and Z must be finite";
+    if (d_X0) detail::require_finite<double>(d_X0, nullptr, n_rhs, nonfinite_start, stream);
+    if (basis_cols > 0)
+        detail::require_finite<double>(d_basis, nullptr, mul_size_t(n, basis_cols), nonfinite_start, stream);
     std::vector<double> eigenvalues(k);
     if (k > 0) {
         detail::require_finite<double>(factors->d_U, nullptr, mul_size_t(n, k), nonfinite, stream);
@@ -4642,9 +4716,9 @@ inline PcgResult nystrom_pcg_solve_batched(
         HSK_CUDA_CHECK(cudaMemcpyAsync(d_coef.get(), coef.data(), sizeof(double) * num_rhs,
                                        cudaMemcpyHostToDevice, stream));
     };
-    const auto apply_operator = [&](const double* in, double* out) {
-        implicit_kernel_matmul(H.blas(), kt, d_X, n, d_X, n, d, gamma, in, num_rhs, out, stream, &kws);
-        detail::device_axpy_f64(n_rhs, lambda, in, out, stream);
+    const auto apply_operator = [&](const double* in, double* out, int cols) {
+        implicit_kernel_matmul(H.blas(), kt, d_X, n, d_X, n, d, gamma, in, cols, out, stream, &kws);
+        detail::device_axpy_f64(mul_size_t(n, cols), lambda, in, out, stream);
     };
 
     col_norms(d_R.get(), b_norm);
@@ -4659,6 +4733,58 @@ inline PcgResult nystrom_pcg_solve_batched(
     if (!any_active()) {
         res.status = PcgStatus::ZeroRhs;
         return res;
+    }
+
+    // The guesses may come from another operator, so each is judged on its residual, recomputed from
+    // this one. It must be below the best so far, which for a cold column is ||b_j||.
+    std::vector<int> warm(num_rhs), take(num_rhs);
+    const auto consider = [&](const double* d_V) {  // uses P and Ap, which are free before the first cycle
+        apply_operator(d_V, d_Ap.get(), num_rhs);
+        detail::kernel_pcg_true_residual<<<vec_grd_x, 256, 0, stream>>>(
+            d_B, d_Ap.get(), n, n_rhs, d_rhs_scale.get(), d_P.get());
+        HSK_CUDA_CHECK(cudaGetLastError());
+        col_norms(d_P.get(), r_norm);
+        for (int j = 0; j < num_rhs; ++j) {
+            const double rel = r_norm[j] / b_norm[j];
+            take[j] = b_norm[j] > 0 && rel < res.col_rel_residual[j];
+            if (!take[j]) continue;
+            warm[j] = 1;
+            active[j] = rel > tol;
+            res.col_rel_residual[j] = rel;
+        }
+        HSK_CUDA_CHECK(cudaMemcpyAsync(d_active.get(), take.data(), sizeof(int) * num_rhs,
+                                       cudaMemcpyHostToDevice, stream));
+        detail::kernel_pcg_take_start<<<vec_grd_x, 256, 0, stream>>>(
+            d_active.get(), d_V, d_P.get(), n, n_rhs, d_rhs_scale.get(), d_Alpha, d_A.get(), d_R.get());
+        HSK_CUDA_CHECK(cudaGetLastError());
+        HSK_CUDA_CHECK(cudaStreamSynchronize(stream));  // `take` is reused
+    };
+    if (d_X0) consider(d_X0);
+    if (basis_cols > 0) {
+        const int r = basis_cols;
+        const double one = 1.0, zero = 0.0;
+        DeviceBuf<double> d_AQ(mul_size_t(n, r)), d_H(mul_size_t(r, r)), d_G(mul_size_t(r, num_rhs));
+        std::vector<double> gram(d_H.size()), rhs(d_G.size());
+        apply_operator(d_basis, d_AQ.get(), r);
+        HSK_CUBLAS_CHECK(cublasDgemm(H.blas(), CUBLAS_OP_T, CUBLAS_OP_N, r, r, n, &one, d_basis, n,
+                                     d_AQ.get(), n, &zero, d_H.get(), r));
+        HSK_CUBLAS_CHECK(cublasDgemm(H.blas(), CUBLAS_OP_T, CUBLAS_OP_N, r, num_rhs, n, &one, d_basis, n,
+                                     d_R.get(), n, &zero, d_G.get(), r));
+        HSK_CUDA_CHECK(cudaMemcpyAsync(gram.data(), d_H.get(), sizeof(double) * gram.size(),
+                                       cudaMemcpyDeviceToHost, stream));
+        HSK_CUDA_CHECK(cudaMemcpyAsync(rhs.data(), d_G.get(), sizeof(double) * rhs.size(),
+                                       cudaMemcpyDeviceToHost, stream));
+        HSK_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (detail::solve_small_spd(r, gram, num_rhs, rhs)) {
+            HSK_CUDA_CHECK(cudaMemcpyAsync(d_G.get(), rhs.data(), sizeof(double) * rhs.size(),
+                                           cudaMemcpyHostToDevice, stream));
+            HSK_CUBLAS_CHECK(cublasDgemm(H.blas(), CUBLAS_OP_N, CUBLAS_OP_N, n, num_rhs, r, &one, d_basis, n,
+                                         d_G.get(), r, &zero, d_Z.get(), n));
+            detail::kernel_pcg_add_step<<<vec_grd_x, 256, 0, stream>>>(
+                d_Alpha, n, n_rhs, d_rhs_scale.get(), d_Z.get());
+            HSK_CUDA_CHECK(cudaGetLastError());
+            consider(d_Z.get());
+        }
     }
 
     for (int cycle = 0; cycle <= detail::kPcgMaxRestarts; ++cycle) {
@@ -4682,7 +4808,7 @@ inline PcgResult nystrom_pcg_solve_batched(
                 active[j] = active[j] && std::isfinite(rz_old[j]) && rz_old[j] > 0 &&
                             rz_old[j] > 1e-30 * rz_init[j];
             if (!any_active()) break;
-            apply_operator(d_P.get(), d_Ap.get());
+            apply_operator(d_P.get(), d_Ap.get(), num_rhs);
             col_dots(d_P.get(), d_Ap.get(), pAp);
             for (int j = 0; j < num_rhs; ++j) {
                 coef[j] = active[j] ? rz_old[j] / pAp[j] : 0.0;
@@ -4728,7 +4854,7 @@ inline PcgResult nystrom_pcg_solve_batched(
             broke[j] = 1;  // never hand back inf / nan; 0 has residual 1
             HSK_CUDA_CHECK(cudaMemsetAsync(column(d_V, j), 0, sizeof(double) * n, stream));
         }
-        apply_operator(d_V, d_Ap.get());
+        apply_operator(d_V, d_Ap.get(), num_rhs);
         detail::kernel_pcg_true_residual<<<vec_grd_x, 256, 0, stream>>>(
             d_B, d_Ap.get(), n, n_rhs, d_rhs_scale.get(), d_R.get());
         HSK_CUDA_CHECK(cudaGetLastError());
@@ -4743,7 +4869,8 @@ inline PcgResult nystrom_pcg_solve_batched(
             double& best = res.col_rel_residual[j];
             active[j] = passed[j] && !broke[j] && rel > tol && (cycle == 0 || rel <= 0.5 * best);
             // CG lowers the energy norm, so its first answer is kept even if the residual grew.
-            if (cycle == 0 || rel < best) {
+            const bool first = cycle == 0 && !(warm[j] && res.col_iters[j] == 0);
+            if (first || rel < best) {
                 HSK_CUDA_CHECK(cudaMemcpyAsync(column(d_Alpha, j), column(d_V, j), sizeof(double) * n,
                                                cudaMemcpyDeviceToDevice, stream));
                 best = rel;

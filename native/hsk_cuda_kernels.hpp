@@ -147,16 +147,19 @@ HskNystromFactorsDevice nystrom_fit(const void* x, int n, int d, int k, double g
                                     int oversample, int power_iters, double shift_eps,
                                     std::uint64_t seed, int k_tile, int kernel_type,
                                     void* stream, int device_id, HskDType compute_dtype);
+// x0 (n x num_rhs) and basis (n x basis_cols, orthonormal) are optional column-major FP64 device arrays.
 PcgAdapterResult nystrom_pcg(const void* x, int n, int d, const void* rhs,
                              int num_rhs, double gamma, double lambda,
                              const HskNystromFactorsDevice* factors, double tol,
                              int max_iters, int k_tile, int kernel_type, void* stream,
-                             int device_id = -1);
+                             int device_id = -1, const void* x0 = nullptr,
+                             const void* basis = nullptr, int basis_cols = 0);
 PcgAdapterResult nystrom_pcg_batched(const void* x, int n, int d, const void* rhs,
                                      int num_rhs, double gamma, double lambda,
                                      const HskNystromFactorsDevice* factors, double tol,
                                      int max_iters, int k_tile, int kernel_type, void* stream,
-                                     int device_id = -1);
+                                     int device_id = -1, const void* x0 = nullptr,
+                                     const void* basis = nullptr, int basis_cols = 0);
 HskDeviceTensor kernel_matmul(const void* xa, int m, const void* xb, int n, int d,
                               int kernel_type, double gamma, const void* omega, int l,
                               void* stream, int k_tile = 1024, int device_id = -1);
@@ -172,16 +175,19 @@ RbfVjpResultDevice rbf_vjp(const void* xa, int m, const void* xb, int n, int d,
                            void* stream, int k_tile = 1024, int device_id = -1,
                            HskDType compute_dtype = HSK_F64);
 
+// seed_v (n x seed_cols, column-major, on the host) replaces the first columns of the random start.
 HskSvdResultDevice pipelined_block_krylov_stream(int m, int n, int tile_rows,
                                                 const DenseTileCallback& fill, int rank,
                                                 int oversample, int power_iters,
                                                 std::uint64_t seed, bool compute_u,
-                                                void* stream, bool use_krylov = true);
+                                                void* stream, bool use_krylov = true,
+                                                const double* seed_v = nullptr, int seed_cols = 0);
 HskSvdResultDevice pipelined_block_krylov_csr(int m, int n, const std::int32_t* indptr,
                                               const std::int32_t* indices, const double* values,
                                               int rank, int oversample, int power_iters,
                                               std::uint64_t seed, bool compute_u, int tile_rows,
                                               void* stream, bool use_krylov = true,
-                                              const double* col_mean = nullptr);
+                                              const double* col_mean = nullptr,
+                                              const double* seed_v = nullptr, int seed_cols = 0);
 
 }  // namespace hsk_cuda

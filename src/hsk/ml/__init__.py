@@ -20,6 +20,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "TorchSparseStackActivationSketch": ("torch", "TorchSparseStackActivationSketch"),
     "eora_quant_repair": ("torch", "eora_quant_repair"),
     "rbf_kernel_matmul": ("torch", "rbf_kernel_matmul"),
+    "rbf_kernel_solve": ("torch", "rbf_kernel_solve"),
+    "spd_solve": ("torch", "spd_solve"),
+    "SpdSolveError": ("torch", "SpdSolveError"),
+    "SpdSolveInfo": ("torch", "SpdSolveInfo"),
     # connectors
     "hydrate_from_duckdb": ("connectors", "hydrate_from_duckdb"),
     "update_from_arrow": ("connectors", "update_from_arrow"),

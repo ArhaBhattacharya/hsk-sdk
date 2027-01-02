@@ -894,6 +894,33 @@ hsk::BlockKrylovOptions make_krylov_opts(Index rank, Index oversample, int power
   return o;
 }
 
+// How block_krylov_* starts: from scratch, from a sketch's V (seed_v), or from a caller's V_init.
+struct KrylovStart {
+  hsk::BlockKrylovOptions opts;
+  MatrixXd seed_V;
+  bool has_seed = false;
+  std::uint64_t certificate_seed = 0;
+};
+
+KrylovStart make_krylov_start(const hsk::BlockKrylovOptions& opts, nb::handle seed_v_obj,
+                              nb::handle v_init_obj, Index m, Index n) {
+  KrylovStart start{opts, MatrixXd(), !seed_v_obj.is_none(), opts.seed};
+  if (start.has_seed && !v_init_obj.is_none())
+    throw std::invalid_argument("rsvd_certified: pass either init_sketch or V_init, not both");
+  if (start.has_seed) {
+    start.seed_V = parse_optional_matrix_2d(seed_v_obj, "init_sketch");
+    if (!start.seed_V.allFinite())
+      throw std::invalid_argument("rsvd_certified: non-finite values in init_sketch");
+  } else if (!v_init_obj.is_none()) {
+    hsk::WarmStart warm = hsk::warm_start(parse_optional_matrix_2d(v_init_obj, "V_init"), opts, m, n);
+    start.opts = warm.opts;
+    start.seed_V = std::move(warm.V);
+    start.has_seed = start.seed_V.cols() > 0;
+    start.certificate_seed = warm.certificate_seed;
+  }
+  return start;
+}
+
 nb::tuple rsvd_coo_dispatch(Index m, Index n, nb::object r_obj, nb::object c_obj, nb::object v_obj,
                             Index rank, Index oversample, int power_iters, double c_factor,
                             std::uint64_t seed) {
@@ -973,17 +1000,12 @@ nb::tuple block_krylov_csr_dispatch(Index m, Index n, nb::object indptr, nb::obj
                                     nb::object data, Index rank, Index oversample, int power_iters,
                                     const std::string& method, const std::string& test_matrix,
                                     double c_factor, std::uint64_t seed, bool compute_u,
-                                    nb::object seed_v_obj, nb::object col_mean_obj) {
+                                    nb::object seed_v_obj, nb::object col_mean_obj,
+                                    nb::object v_init_obj) {
   if (m < 1 || n < 1) throw std::invalid_argument("rsvd_certified: m and n must be >= 1");
-  const hsk::BlockKrylovOptions opts = make_krylov_opts(
-      rank, oversample, power_iters, method, test_matrix, c_factor, seed, compute_u);
-  const bool has_seed = !seed_v_obj.is_none();
-  MatrixXd seed_mat;
-  if (has_seed) {
-    seed_mat = parse_optional_matrix_2d(seed_v_obj, "init_sketch");
-    if (!seed_mat.allFinite())
-      throw std::invalid_argument("rsvd_certified: non-finite values in init_sketch");
-  }
+  const KrylovStart start = make_krylov_start(
+      make_krylov_opts(rank, oversample, power_iters, method, test_matrix, c_factor, seed, compute_u),
+      seed_v_obj, v_init_obj, m, n);
   const std::optional<VectorXd> col_mean = parse_optional_col_mean(col_mean_obj, n, "rsvd_certified");
 
   return dispatch_csr(m, n, indptr, indices, data, "rsvd_certified",
@@ -996,11 +1018,11 @@ nb::tuple block_krylov_csr_dispatch(Index m, Index n, nb::object indptr, nb::obj
                         {
                           nb::gil_scoped_release release;
                           view.validate();
-                          Eigen::Ref<const MatrixXd> seed_ref(seed_mat);
+                          Eigen::Ref<const MatrixXd> seed_ref(start.seed_V);
                           const VectorXd* cm_ptr = col_mean ? &*col_mean : nullptr;
-                          res = hsk::block_krylov_svd(view, opts, has_seed ? &seed_ref : nullptr, cm_ptr);
+                          res = hsk::block_krylov_svd(view, start.opts, start.has_seed ? &seed_ref : nullptr, cm_ptr);
                           cert = centered_residual_norm_estimate(
-                              view, compute_u ? res.U : res.V, compute_u, cm_ptr, seed);
+                              view, compute_u ? res.U : res.V, compute_u, cm_ptr, start.certificate_seed);
                         }
                         nb::object u_out = compute_u ? nb::cast(std::move(res.U)) : nb::object(nb::none());
                         return nb::make_tuple(std::move(u_out), std::move(res.S), std::move(res.V), cert);
@@ -1010,16 +1032,10 @@ nb::tuple block_krylov_csr_dispatch(Index m, Index n, nb::object indptr, nb::obj
 nb::tuple block_krylov_dense_dispatch(nb::object A, Index rank, Index oversample, int power_iters,
                                       const std::string& method, const std::string& test_matrix,
                                       double c_factor, std::uint64_t seed, bool compute_u,
-                                      nb::object seed_v_obj, nb::object col_mean_obj) {
+                                      nb::object seed_v_obj, nb::object col_mean_obj,
+                                      nb::object v_init_obj) {
   const hsk::BlockKrylovOptions opts = make_krylov_opts(
       rank, oversample, power_iters, method, test_matrix, c_factor, seed, compute_u);
-  const bool has_seed = !seed_v_obj.is_none();
-  MatrixXd seed_mat;
-  if (has_seed) {
-    seed_mat = parse_optional_matrix_2d(seed_v_obj, "init_sketch");
-    if (!seed_mat.allFinite())
-      throw std::invalid_argument("rsvd_certified: non-finite values in init_sketch");
-  }
 
   return dispatch_dense_2d(A, "rsvd_certified",
                            [&](const auto* ptr, Index m, Index n, Index rs, Index cs) {
@@ -1027,6 +1043,7 @@ nb::tuple block_krylov_dense_dispatch(nb::object A, Index rank, Index oversample
                                throw std::invalid_argument("rsvd_certified: m and n must be >= 1");
                              const std::optional<VectorXd> col_mean =
                                  parse_optional_col_mean(col_mean_obj, n, "rsvd_certified");
+                             const KrylovStart start = make_krylov_start(opts, seed_v_obj, v_init_obj, m, n);
                              using Scalar = std::remove_cv_t<std::remove_pointer_t<decltype(ptr)>>;
                              hsk::StridedDenseView<Scalar> view{ptr, m, n, rs, cs};
                              SvdResult res;
@@ -1071,10 +1088,10 @@ nb::tuple block_krylov_dense_dispatch(nb::object A, Index rank, Index oversample
                                  if (compute_u) res.U = svd_full.matrixU().leftCols(k);
                                  cert = (k < s_full.size()) ? static_cast<double>(s_full(k)) : 0.0;
                                } else {
-                                 Eigen::Ref<const MatrixXd> seed_ref(seed_mat);
-                                 res = hsk::block_krylov_svd(view, opts, has_seed ? &seed_ref : nullptr, cm_ptr);
+                                 Eigen::Ref<const MatrixXd> seed_ref(start.seed_V);
+                                 res = hsk::block_krylov_svd(view, start.opts, start.has_seed ? &seed_ref : nullptr, cm_ptr);
                                  cert = centered_residual_norm_estimate(
-                                     view, compute_u ? res.U : res.V, compute_u, cm_ptr, seed);
+                                     view, compute_u ? res.U : res.V, compute_u, cm_ptr, start.certificate_seed);
                                }
                              }
                              nb::object u_out = compute_u ? nb::cast(std::move(res.U)) : nb::object(nb::none());
@@ -1344,7 +1361,7 @@ nb::tuple nystrom_fit_py(nb::object X, const std::string& kernel, double gamma, 
 
 nb::tuple nystrom_pcg_py(nb::object X, const std::string& kernel, double gamma, double lam,
                          nb::DRef<const MatrixXd> B, nb::object U_obj, nb::object L_obj,
-                         double tol, int max_iters, Index k_tile) {
+                         double tol, int max_iters, Index k_tile, nb::object X0_obj, nb::object Z_obj) {
   const Feat f = feat_view(X, "X");
   const hsk::KernelType kt = parse_kernel(kernel);
   nb::object U_holder;
@@ -1371,13 +1388,19 @@ nb::tuple nystrom_pcg_py(nb::object X, const std::string& kernel, double gamma, 
     Eigen::Map<const MatrixXd, 0, Stride> U_map(U_arr.data(), u_rows, u_cols, stride);
     fac.emplace(U_map, Lambda, u_cols);
   }
+  const bool has_x0 = !X0_obj.is_none(), has_z = !Z_obj.is_none();
+  MatrixXd X0, Z;
+  if (has_x0) X0 = parse_optional_matrix_2d(X0_obj, "x0");
+  if (has_z) Z = parse_optional_matrix_2d(Z_obj, "Z");
   MatrixXd Alpha(B.rows(), B.cols());
   hsk::PcgResult r;
   {
     nb::gil_scoped_release release;
+    const Eigen::Ref<const MatrixXd> x0_ref(X0), z_ref(Z);
     r = with_colmajor_ref(B, [&](const Eigen::Ref<const MatrixXd>& B_ref) {
       return hd::nystrom_pcg_solve_view(kt, f.ptr, f.rows, f.d, gamma, lam, B_ref, Alpha,
-                                        fac ? &*fac : nullptr, tol, max_iters, k_tile);
+                                        fac ? &*fac : nullptr, tol, max_iters, k_tile,
+                                        has_x0 ? &x0_ref : nullptr, has_z ? &z_ref : nullptr);
     });
   }
   std::vector<int> col_status_ints;
@@ -1589,14 +1612,14 @@ NB_MODULE(hsk_native, mod) {
           nb::arg("method") = "krylov", nb::arg("test_matrix") = "gaussian",
           nb::arg("c_factor") = 8.0, nb::arg("seed") = static_cast<std::uint64_t>(42),
           nb::arg("compute_u") = true, nb::arg("seed_v") = nb::none(),
-          nb::arg("col_mean") = nb::none());
+          nb::arg("col_mean") = nb::none(), nb::arg("v_init") = nb::none());
 
   mod.def("block_krylov_dense", &block_krylov_dense_dispatch, nb::arg("A"), nb::arg("rank"),
           nb::arg("oversample") = 10, nb::arg("power_iters") = 2,
           nb::arg("method") = "krylov", nb::arg("test_matrix") = "gaussian",
           nb::arg("c_factor") = 8.0, nb::arg("seed") = static_cast<std::uint64_t>(42),
           nb::arg("compute_u") = true, nb::arg("seed_v") = nb::none(),
-          nb::arg("col_mean") = nb::none());
+          nb::arg("col_mean") = nb::none(), nb::arg("v_init") = nb::none());
 
   mod.def("csr_fused_ata", &csr_fused_ata_dispatch, nb::arg("m_rows"), nb::arg("n_cols"),
           nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("Q"),
@@ -1654,7 +1677,8 @@ NB_MODULE(hsk_native, mod) {
 
   mod.def("nystrom_pcg", &nystrom_pcg_py, nb::arg("X"), nb::arg("kernel"), nb::arg("gamma"),
           nb::arg("lam"), nb::arg("B"), nb::arg("U") = nb::none(), nb::arg("Lambda") = nb::none(),
-          nb::arg("tol") = 1e-8, nb::arg("max_iters") = 200, nb::arg("k_tile") = 1024);
+          nb::arg("tol") = 1e-8, nb::arg("max_iters") = 200, nb::arg("k_tile") = 1024,
+          nb::arg("x0") = nb::none(), nb::arg("Z") = nb::none());
 
   mod.def("kernel_matmul", &kernel_matmul_py, nb::arg("X_A"), nb::arg("Omega"),
           nb::arg("X_B") = nb::none(), nb::arg("kernel") = "rbf", nb::arg("gamma") = 0.05,

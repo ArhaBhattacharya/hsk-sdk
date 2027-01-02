@@ -68,6 +68,8 @@ hsk.nystrom_pcg_solve(
     max_iters=200,
     k_tile=1024,
     device="cpu",
+    x0=None,
+    Z=None,
 ) -> PcgResult
 
 hsk.nystrom_pcg_solve_batched(
@@ -82,6 +84,8 @@ hsk.nystrom_pcg_solve_batched(
     max_iters=200,
     k_tile=1024,
     device="cpu",
+    x0=None,
+    Z=None,
 ) -> BatchedPcgResult
 ```
 
@@ -99,6 +103,37 @@ Solves $(K(X, X) + \lambda I) \alpha = b$ (single 1-D RHS) or $(K(X, X) + \lambd
   * `BatchedPcgResult(alpha, iters, rel_residual, col_iters, col_rel_residual, status, col_status)`
 
 `PcgStatus` values are `CONVERGED`, `MAX_ITERS`, `ZERO_RHS`, and `BREAKDOWN`. `PcgResult.status` reports the scalar solve status. The batched result includes an aggregate `status` and a per-column `col_status` tuple.
+
+### Starting from earlier solutions
+
+Both solvers accept two optional starting points, for sequences of related systems:
+
+* **x0** : *array_like with the shape of the right-hand side* - A starting guess.
+* **Z** : *array_like of shape (n, r)* - A recycled basis. With `A = K + lam I`, the solver starts from `x0 + Z (Z^T A Z)^-1 Z^T (b - A x0)`, where `x0` is 0 if it was not given or not accepted. `Z` does not need to be orthonormal or to have full rank. If the projected matrix `Z^T A Z` is not safely positive definite, `Z` is ignored.
+
+Each guess is checked before use: the solver recomputes `b - A x` with the current operator and accepts the guess, per column, only if its norm is below `||b||`. Otherwise that column starts from 0, and its iterates are those of a solve without `x0` and `Z`. A solve therefore never starts from a larger residual than a cold one. This does not promise fewer iterations in every case, since a smaller starting residual can still be harder for CG to reduce. Each guess costs one extra kernel product, and `Z` one more product with `r` columns. The result does not say whether a guess was accepted; compare `iters`.
+
+---
+
+## `hsk.RecycledSubspace`
+
+```python
+hsk.RecycledSubspace(max_rank=8)
+```
+
+Keeps recent solutions and turns them into the `Z` argument of the PCG solvers.
+
+```python
+recycled = hsk.RecycledSubspace(max_rank=8)
+for X, b in sequence:
+    res = hsk.nystrom_pcg_solve(X, b, lam, Z=recycled.Z)
+    recycled.add(res)
+```
+
+* `add(solution)`: Records an array of shape `(n,)` or `(n, num_rhs)`, or a `PcgResult` / `BatchedPcgResult`. The newest `max_rank` columns are kept. Zero columns are skipped.
+* `Z`: Orthonormal basis of the stored solutions, or `None` while there are none.
+* `clear()`: Forgets every solution. Needed before the number of rows changes.
+* `len(recycled)`: Number of stored solutions.
 
 ---
 

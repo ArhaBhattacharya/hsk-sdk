@@ -252,7 +252,7 @@ if(HSK_BUILD_DUCKDB_EXTENSION)
             -n hsk
             -p "${_HSK_DDB_PLATFORM}"
             -dv v1.2.0
-            -ev v0.3.1
+            -ev v0.4.0
             --abi-type C_STRUCT
             -o "${HSK_DUCKDB_EXTENSION_OUTPUT}"
     BYPRODUCTS "${HSK_DUCKDB_EXTENSION_OUTPUT}"
